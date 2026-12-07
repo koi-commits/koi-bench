@@ -908,30 +908,43 @@ def claude_invocations(blob):
 
 
 def codex_invocations(blob):
-    """Codex `exec --json` (VERIFY): command-execution events are emitted by the harness. Two shapes are
-    accepted: one object holding command + output/exit_code, or begin/end events linked by call_id."""
+    """Codex `exec --json` (VERIFY): command-execution events are emitted by the harness. Only two shapes are
+    accepted at two fixed positions, everything else (no recursion) is ignored:
+    (a) a top-level event with type == "item.completed" whose "item" has type == "command_execution",
+        command (str or list), aggregated_output (str) and an integer exit_code (bool is not an integer);
+    (b) the top-level event's "msg" with type == "exec_command_begin" (call_id, command) paired by call_id with
+        type == "exec_command_end" (same call_id, integer exit_code, output string)."""
     found, begin, end = [], {}, {}
 
-    def walk(o):
-        if isinstance(o, dict):
-            cmd = o.get("command")
-            out = next((o[k] for k in ("aggregated_output", "formatted_output", "stdout", "output") if isinstance(o.get(k), str)), None)
-            cid = o.get("call_id")
-            if isinstance(cmd, list):
-                cmd = " ".join(str(x) for x in cmd)
-            if isinstance(cmd, str) and out is not None and ("exit_code" in o or "status" in o):
-                found.append((cmd, out + ("\n" + o["stderr"] if isinstance(o.get("stderr"), str) else "")))
-            elif cid is not None and isinstance(cmd, str):
-                begin[cid] = cmd
-            elif cid is not None and out is not None and "exit_code" in o:
-                end[cid] = out + ("\n" + o["stderr"] if isinstance(o.get("stderr"), str) else "")
-            for v in o.values():
-                walk(v)
-        elif isinstance(o, list):
-            for v in o:
-                walk(v)
+    def is_int(x):
+        return isinstance(x, int) and not isinstance(x, bool)
+
+    def cmd_text(c):
+        if isinstance(c, list):
+            return " ".join(str(x) for x in c)
+        return c if isinstance(c, str) else None
+
+    def with_stderr(o, out):
+        return out + ("\n" + o["stderr"] if isinstance(o.get("stderr"), str) else "")
+
     for ev in _json_lines(blob):
-        walk(ev)
+        item = ev.get("item")
+        if ev.get("type") == "item.completed" and isinstance(item, dict) and item.get("type") == "command_execution":
+            cmd = cmd_text(item.get("command"))
+            if cmd is not None and isinstance(item.get("aggregated_output"), str) and is_int(item.get("exit_code")):
+                found.append((cmd, with_stderr(item, item["aggregated_output"])))
+        m = ev.get("msg")
+        if not isinstance(m, dict) or not isinstance(m.get("call_id"), str):
+            continue
+        if m.get("type") == "exec_command_begin":
+            cmd = cmd_text(m.get("command"))
+            if cmd is not None:
+                begin[m["call_id"]] = cmd
+        elif m.get("type") == "exec_command_end" and is_int(m.get("exit_code")):
+            out = next((m[k] for k in ("aggregated_output", "formatted_output", "stdout", "output")
+                        if isinstance(m.get(k), str)), None)
+            if out is not None:
+                end[m["call_id"]] = with_stderr(m, out)
     found += [(begin[c], end[c]) for c in begin if c in end]
     return found
 
