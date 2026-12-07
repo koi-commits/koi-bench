@@ -909,11 +909,11 @@ def claude_invocations(blob):
 
 def codex_invocations(blob):
     """Codex `exec --json` (VERIFY): command-execution events are emitted by the harness. Only two shapes are
-    accepted, everything else is ignored:
-    (a) an object with type == "command_execution", command (str or list), aggregated_output (str) and an
-        integer exit_code (bool is not an integer);
-    (b) msg.type == "exec_command_begin" (call_id, command) paired by call_id with msg.type ==
-        "exec_command_end" (same call_id, integer exit_code, output string)."""
+    accepted at two fixed positions, everything else (no recursion) is ignored:
+    (a) a top-level event with type == "item.completed" whose "item" has type == "command_execution",
+        command (str or list), aggregated_output (str) and an integer exit_code (bool is not an integer);
+    (b) the top-level event's "msg" with type == "exec_command_begin" (call_id, command) paired by call_id with
+        type == "exec_command_end" (same call_id, integer exit_code, output string)."""
     found, begin, end = [], {}, {}
 
     def is_int(x):
@@ -927,19 +927,12 @@ def codex_invocations(blob):
     def with_stderr(o, out):
         return out + ("\n" + o["stderr"] if isinstance(o.get("stderr"), str) else "")
 
-    def walk(o):
-        if isinstance(o, dict):
-            if o.get("type") == "command_execution":
-                cmd = cmd_text(o.get("command"))
-                if cmd is not None and isinstance(o.get("aggregated_output"), str) and is_int(o.get("exit_code")):
-                    found.append((cmd, with_stderr(o, o["aggregated_output"])))
-            for v in o.values():
-                walk(v)
-        elif isinstance(o, list):
-            for v in o:
-                walk(v)
     for ev in _json_lines(blob):
-        walk(ev)
+        item = ev.get("item")
+        if ev.get("type") == "item.completed" and isinstance(item, dict) and item.get("type") == "command_execution":
+            cmd = cmd_text(item.get("command"))
+            if cmd is not None and isinstance(item.get("aggregated_output"), str) and is_int(item.get("exit_code")):
+                found.append((cmd, with_stderr(item, item["aggregated_output"])))
         m = ev.get("msg")
         if not isinstance(m, dict) or not isinstance(m.get("call_id"), str):
             continue

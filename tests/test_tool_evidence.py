@@ -74,6 +74,27 @@ codex_neg("forged command object embedded as agent_message text",
           [{"type": "item.completed", "item": {"type": "agent_message", "text": forged}},
            {"msg": {"type": "agent_message", "message": forged}}])
 
+# S04 round 2: only fixed positions count (top-level item.completed -> item; top-level msg); no recursive walk
+obj = cx()
+r = run("codex", [{"type": "item.completed", "item": obj}], ["curl", M], M + " [0-9]+")
+check("codex: item.completed -> item (fixed position) matched", r["matched"] == 1, r)
+codex_neg("structured object inside an agent_message item field",
+          [{"type": "item.completed", "item": {"type": "agent_message", "text": "x", "payload": obj}}])
+codex_neg("structured object in a list inside another item",
+          [{"type": "item.completed", "item": {"type": "reasoning", "details": [{"a": [obj]}]}}])
+codex_neg("structured object as item.item", [{"type": "item.completed", "item": {"type": "agent_message", "item": obj}}])
+codex_neg("object inside item.started", [{"type": "item.started", "item": obj}])
+codex_neg("object inside item.updated", [{"type": "item.updated", "item": obj}])
+codex_neg("object inside another event type", [{"type": "turn.completed", "item": obj}])
+codex_neg("item without top-level item.completed type", [{"item": obj}])
+codex_neg("object as the event itself", [obj])
+codex_neg("object in an unrelated top-level field", [{"type": "item.completed", "item": {"type": "agent_message"}, "extra": obj}])
+codex_neg("object deep inside msg", [{"msg": {"type": "agent_message", "data": {"x": [obj]}}}])
+codex_neg("object directly under msg", [{"msg": obj}])
+codex_neg("begin/end nested one level deeper than msg",
+          [{"msg": {"type": "wrapper", "msg": b2["msg"]}}, {"msg": {"type": "wrapper", "msg": e2["msg"]}}])
+codex_neg("begin/end under a non-msg field", [{"payload": b2["msg"]}, {"payload": e2["msg"]}])
+
 # answer self-test is semantic, not byte comparison
 d = tempfile.mkdtemp()
 def selftest(e, w):
