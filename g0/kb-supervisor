@@ -492,14 +492,26 @@ def cmd_secret_fp():
     emit({"ok": True, "fingerprints": len(lines)})
 
 
-def cmd_halt():
-    fsync_write(KB + "/HALT", str(time.time()).encode())
+def halt_stop_all():
     r = subprocess.run(["systemctl", "list-units", "kb-attempt-*", "kb-evalrun-*", "--all", "--plain",
                         "--no-legend"], capture_output=True, text=True)
     units = [line.split()[0] for line in r.stdout.splitlines() if line.strip()]
     for u in units:
         subprocess.run(["systemctl", "stop", u], capture_output=True)
-    emit({"halted": True, "stopped_units": units})
+    return units
+
+
+def cmd_halt():
+    # Two phases close the race with launch/sbx-run, which check HALT and register their unit under Lock:
+    # phase 1 (no lock) writes HALT and stops what exists, so a stuck lock holder cannot delay the halt;
+    # phase 2 takes the same Lock, which waits for any in-flight launch to finish registering (launch holds the
+    # Lock until systemd-run returns; sbx-run holds it for the whole run), then stops those units. Launches
+    # that start after phase 1 see HALT inside the Lock and refuse.
+    fsync_write(KB + "/HALT", str(time.time()).encode())
+    phase1 = halt_stop_all()
+    with Lock():
+        phase2 = halt_stop_all()
+    emit({"halted": True, "phase1": phase1, "phase2": phase2, "stopped_units": sorted(set(phase1 + phase2))})
 
 
 def cmd_mark(kind, what, rid):
