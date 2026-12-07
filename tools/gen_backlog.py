@@ -85,7 +85,7 @@ def body(i):
 
 
 os.makedirs(os.path.join(ROOT, "backlog"), exist_ok=True)
-doc = {"status": "final_draft_not_published", "version": "1.1",
+doc = {"status": "final_draft_not_published", "version": "1.2",
        "milestones": {m[0]: {"title": m[1], "description": m[2]} for m in MILESTONES},
        "labels": [{"name": l[0], "color": l[1], "description": l[2]} for l in LABELS],
        "role_separation": {"implementation": impl, "acceptance": acc},
@@ -95,7 +95,7 @@ doc = {"status": "final_draft_not_published", "version": "1.1",
 with open(os.path.join(ROOT, "backlog", "issues.json"), "w", encoding="utf-8", newline="\n") as f:
     json.dump(doc, f, ensure_ascii=False, indent=2)
 
-md = ["# koi-bench Backlog v1.1", "",
+md = ["# koi-bench Backlog v1.2", "",
       "由 `tools/backlog_source.py` 生成（`python3 tools/gen_backlog.py`），请勿手改本文件。", "",
       "## 里程碑", ""]
 md += ["- **%s %s**：%s" % m for m in MILESTONES]
