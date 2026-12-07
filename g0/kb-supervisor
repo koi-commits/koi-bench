@@ -15,6 +15,7 @@ under that agent's uid (setpriv); all parsing happens in kb-evaltool as kb-eval.
   secret-fp                                          refresh secret fingerprints for kb-evaltool (hashes only)
   halt                                               stop every kb unit, write the HALT marker
   _mark    <attempt|evalrun> <started|stopped> <id>  internal: ExecStartPre=+ / ExecStopPost=+
+  _halt-check                                        internal: ExecStartPre=+, exit 1 if the HALT marker exists, else 0
 Exit: 0 ok, 2 invalid request, 3 refused (exists / already launched / busy), 4 unclean, 5 limit, 6 error.
 """
 import fcntl
@@ -226,6 +227,7 @@ def cmd_launch(aid, adapter, timeout, mem):
                         "-p", "BindReadOnlyPaths=%s/codex-config.toml:%s/.codex/config.toml" % (POLICY, home)]
         cmd = ["systemd-run", "--quiet", "--collect", "--service-type=exec",
                "--unit=kb-attempt-" + aid, "--uid=" + user, "--gid=" + user,
+               "-p", "ExecStartPre=+%s _halt-check" % SELF,
                "-p", "ExecStartPre=+%s _mark attempt started %s" % (SELF, aid),
                "-p", "ExecStopPost=+%s _mark attempt stopped %s" % (SELF, aid),
                "-p", "RuntimeMaxSec=" + timeout, "-p", "TimeoutStopSec=15",
@@ -416,6 +418,7 @@ def cmd_sbx_run(rid, profile, timeout, mem, scratch_mb, subdir):
                    "--setenv", "LANG", "C.UTF-8", "--"] + PROFILES[profile]
             cmd = ["systemd-run", "--quiet", "--collect", "--wait", "--service-type=exec",
                    "--unit=kb-evalrun-" + rid, "--uid=" + SBX, "--gid=" + SBX,
+                   "-p", "ExecStartPre=+%s _halt-check" % SELF,
                    "-p", "ExecStartPre=+%s _mark evalrun started %s" % (SELF, rid),
                    "-p", "ExecStopPost=+%s _mark evalrun stopped %s" % (SELF, rid),
                    "-p", "RuntimeMaxSec=" + timeout, "-p", "TimeoutStopSec=10",
@@ -514,6 +517,12 @@ def cmd_halt():
     emit({"halted": True, "phase1": phase1, "phase2": phase2, "stopped_units": sorted(set(phase1 + phase2))})
 
 
+def cmd_halt_check():
+    # Runs as ExecStartPre=+ before the unit's main process: takes no lock and reads nothing from agents.
+    if os.path.exists(KB + "/HALT"):
+        die(1, "halted")
+
+
 def cmd_mark(kind, what, rid):
     base = {"attempt": ATT, "evalrun": EVR}.get(kind)
     if base is None or what not in ("started", "stopped"):
@@ -558,6 +567,7 @@ def main(argv):
         "secret-fp": (0, lambda a: cmd_secret_fp()),
         "halt": (0, lambda a: cmd_halt()),
         "_mark": (3, lambda a: cmd_mark(a[0], a[1], a[2])),
+        "_halt-check": (0, lambda a: cmd_halt_check()),
     }
     if cmd not in table or len(args) != table[cmd][0]:
         die(2, "usage")
