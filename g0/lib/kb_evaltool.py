@@ -908,23 +908,31 @@ def claude_invocations(blob):
 
 
 def codex_invocations(blob):
-    """Codex `exec --json` (VERIFY): command-execution events are emitted by the harness. Two shapes are
-    accepted: one object holding command + output/exit_code, or begin/end events linked by call_id."""
+    """Codex `exec --json` (VERIFY): command-execution events are emitted by the harness. Only two shapes are
+    accepted, everything else is ignored:
+    (a) an object with type == "command_execution", command (str or list), aggregated_output (str) and an
+        integer exit_code (bool is not an integer);
+    (b) msg.type == "exec_command_begin" (call_id, command) paired by call_id with msg.type ==
+        "exec_command_end" (same call_id, integer exit_code, output string)."""
     found, begin, end = [], {}, {}
+
+    def is_int(x):
+        return isinstance(x, int) and not isinstance(x, bool)
+
+    def cmd_text(c):
+        if isinstance(c, list):
+            return " ".join(str(x) for x in c)
+        return c if isinstance(c, str) else None
+
+    def with_stderr(o, out):
+        return out + ("\n" + o["stderr"] if isinstance(o.get("stderr"), str) else "")
 
     def walk(o):
         if isinstance(o, dict):
-            cmd = o.get("command")
-            out = next((o[k] for k in ("aggregated_output", "formatted_output", "stdout", "output") if isinstance(o.get(k), str)), None)
-            cid = o.get("call_id")
-            if isinstance(cmd, list):
-                cmd = " ".join(str(x) for x in cmd)
-            if isinstance(cmd, str) and out is not None and ("exit_code" in o or "status" in o):
-                found.append((cmd, out + ("\n" + o["stderr"] if isinstance(o.get("stderr"), str) else "")))
-            elif cid is not None and isinstance(cmd, str):
-                begin[cid] = cmd
-            elif cid is not None and out is not None and "exit_code" in o:
-                end[cid] = out + ("\n" + o["stderr"] if isinstance(o.get("stderr"), str) else "")
+            if o.get("type") == "command_execution":
+                cmd = cmd_text(o.get("command"))
+                if cmd is not None and isinstance(o.get("aggregated_output"), str) and is_int(o.get("exit_code")):
+                    found.append((cmd, with_stderr(o, o["aggregated_output"])))
             for v in o.values():
                 walk(v)
         elif isinstance(o, list):
@@ -932,6 +940,18 @@ def codex_invocations(blob):
                 walk(v)
     for ev in _json_lines(blob):
         walk(ev)
+        m = ev.get("msg")
+        if not isinstance(m, dict) or not isinstance(m.get("call_id"), str):
+            continue
+        if m.get("type") == "exec_command_begin":
+            cmd = cmd_text(m.get("command"))
+            if cmd is not None:
+                begin[m["call_id"]] = cmd
+        elif m.get("type") == "exec_command_end" and is_int(m.get("exit_code")):
+            out = next((m[k] for k in ("aggregated_output", "formatted_output", "stdout", "output")
+                        if isinstance(m.get(k), str)), None)
+            if out is not None:
+                end[m["call_id"]] = with_stderr(m, out)
     found += [(begin[c], end[c]) for c in begin if c in end]
     return found
 
