@@ -1,4 +1,4 @@
-"""koi-bench backlog v1.1 -- single source of truth. Edit here, then run tools/gen_backlog.py.
+"""koi-bench backlog v1.2 -- single source of truth. Edit here, then run tools/gen_backlog.py.
 Changes to this file go through a PR like any other change (CONTRIBUTING.md)."""
 
 MILESTONES = [
@@ -125,25 +125,27 @@ ISSUES = [
              "写前意图先于 supervisor 调用提交；事件表只追加",
              "`status --json` 满足规范 §6.2 字段",
          ]),
-    dict(key="O03", ms="M2", title="Fake supervisor、mock agent 与 null-stub",
-         labels=["area:orchestrator", "priority:P0", "role:acceptance"], deps=["P02"],
-         start="只依据规范 §6.3 契约编写，不依赖、不阅读实现方代码。",
+    dict(key="O03", ms="M2", title="Fake supervisor、fake evaluator 与 null-stub（含验收设施更新）",
+         labels=["area:orchestrator", "priority:P0", "role:acceptance", "tcb"], deps=["P02"],
+         start="只依据规范 §6.3 与 ADR-002 编写，不依赖、不阅读实现方代码。分两个 PR：①验收设施更新（ADR-002 F，标 tcb）；②fake 组件。",
          accept=[
-             "fake supervisor 由场景 `fake_supervisor` 对象驱动，覆盖：成功、失败、超时、额度、认证、畸形输出、未清理、started 无 stopped",
-             "null-stub `kb.py` 所有命令退出 1",
-             "只用合成数据；不调用任何真实 provider",
+             "PR①：场景 schema 与 scenario-pack 接受 `fake_evaluator`（≤64KB）；kb_scenario_exec 注入 KB_EVALUATOR、KB_FAKE_EVAL_SCRIPT 并移除 KB_MOCK_AGENT_DIR；oracle 不采信 fake 判定；原有回归全部通过",
+             "fake supervisor 按场景驱动并合成产物：成功、失败、超时、额度、认证、畸形输出、未清理、started 无 stopped；collect 按 ADR-002 A 返回 artifact_path（非 ok 时为 null）",
+             "fake evaluator 实现 inspect / verify / confirm-findings（ADR-002 B），可模拟验证失败、非法产物、畸形响应、超时、确认缺陷、quarantined；保留调用记录",
+             "null-stub `kb.py` 所有命令退出 1；只用合成数据，不调用任何真实 provider",
          ]),
     dict(key="O04", ms="M2", title="CAS 与幂等晋升",
          labels=["area:orchestrator", "priority:P0", "role:implementation"], deps=["O02"],
-         start="规范 §5.7；提交点是 O02 schema 中的 promotions 记录。",
+         start="规范 §5.7 与 ADR-002 B1、D；提交点是 O02 schema 中的 promotions 记录。",
          accept=[
+             "只保存 evaluator `inspect` 返回的 repacked 归档；核验 source_sha256 = collect.sha256、repacked_sha256；CAS 复核通过再次 inspect 完成，不自行解析归档",
              "布局 `cas/sha256/<ab>/<hex>`；临时文件 → fsync → rename → 目录 fsync → SQLite 提交",
              "(job_id, slot) 唯一；同 hash 幂等、不同 hash → quarantined(logic_error)",
              "单元测试：孤儿、缺失、损坏、重复晋升",
          ]),
     dict(key="O05", ms="M2", title="崩溃恢复与 uncertain（CP1–CP8）",
          labels=["area:orchestrator", "priority:P0", "role:implementation"], deps=["O02", "O04"],
-         start="规范 §5.2–§5.3、§6.1 崩溃注入点。",
+         start="规范 §5.2–§5.3、§6.1 崩溃注入点；外部交互只经 KB_SUPERVISOR / KB_EVALUATOR（ADR-002 D）。",
          accept=[
              "实现 KB_CRASHPOINT 全部 8 个注入点",
              "recover 只依据 supervisor verdict；uncertain 不晋升、不续用、换新 attempt",
@@ -151,8 +153,10 @@ ISSUES = [
          ]),
     dict(key="O06", ms="M2", title="重试、审查循环、模式差异、STOP/HALT 与截止守卫",
          labels=["area:orchestrator", "priority:P0", "role:implementation"], deps=["O02"],
-         start="规范 §4.2、§5.4、§5.5、§5.8、§5.9。",
+         start="规范 §4.2、§5.4、§5.5、§5.8、§5.9；verify 与 confirm-findings 的调用方核验见 ADR-002 B2–B4。",
          accept=[
+             "verify 结果逐项核验（attempt_id、evaluator_id、artifact_hash、checks_total>0、checks_passed≤total）；任何接口异常按 §5.4 映射，绝不视为 PASS",
+             "只有 confirmed 进入修复；disputed 保留；security_disposition=quarantined 使 job 隔离；不可信审查声明不能触发全局 HALT",
              "评测模式绝不转交 adapter；重试与审查轮数有上限；同一违反重复即 blocked",
              "STOP 排空、HALT 立即拒绝新启动",
              "截止守卫使用 KB_NOW 可测；全部故障无需真实调用即可复现",
@@ -161,13 +165,13 @@ ISSUES = [
          labels=["area:orchestrator", "priority:P0", "role:acceptance"], deps=["O03"],
          start="场景格式规范 §6.5；矩阵 §9.1。作者与 O01/O02/O04/O05/O06 的作者不同家族。",
          accept=[
-             "public 场景覆盖 §9.1 每一适用行，每个场景注明 spec_refs；全部对 null-stub 失败",
+             "public 场景覆盖 §9.1 每一适用行与 ADR-002 列出的 8 个回归场景，每个场景注明 spec_refs；全部对 null-stub 失败",
              "holdout ≥3 个：本票只提交其 SHA-256（承诺），内容由作者保管；揭示条件见 O08",
              "报告 oracle 覆盖范围（O0–O8）与其余仅场景断言的性质；写明同沙箱判定污染风险",
          ]),
     dict(key="O08", ms="M2", title="离线 G1 验收（CI）与机器可读结果",
          labels=["area:orchestrator", "priority:P0"], deps=["O01", "O04", "O05", "O06", "O07"],
-         start="判定使用 rc5 的 `kb-evaltool scenario-judge` 与 oracle（可信代码，不由实现方修改）。",
+         start="判定使用 `kb-evaltool scenario-judge` 与 oracle（可信代码，不由实现方修改）；执行设施为 O03 PR① 更新后的版本。",
          accept=[
              "揭示顺序：先给被测 commit 打 tag 冻结（`g1-candidate-N`），再公开 holdout 并校验承诺哈希，然后运行；顺序或哈希不符即本次隐藏验收无效",
              "\"首次隐藏验收成绩\"只属于揭示前冻结的那个 commit；揭示后的修复只能报告为\"揭示后通过\"，不得覆盖首次成绩",
@@ -276,7 +280,7 @@ ISSUES += [
     # ------------------------------------------------------------------ M5
     dict(key="F01", ms="M5", title="非 root 编排器接入真实 supervisor",
          labels=["area:future", "priority:P2", "tcb"], deps=["I03"],
-         start="需独立 ADR。",
+         start="需独立 ADR；包含 ADR-002 留给 F01 的部分：真实 supervisor 的 artifact_path 只读交接与快照不可变性、真实 evaluator（kb-evaltool 适配）、mock agent 真实集成。",
          accept=["最小权限固定接口，不授予任意 sudo/systemd", "集成故障注入与边界验收通过后才启用", "不影响已验收的 relay"]),
     dict(key="F02", ms="M5", title="Holdout 与同源偏好实验",
          labels=["area:future", "priority:P2"], deps=["B05"],

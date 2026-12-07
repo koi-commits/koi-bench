@@ -1,4 +1,4 @@
-# koi-bench Backlog v1.1
+# koi-bench Backlog v1.2
 
 由 `tools/backlog_source.py` 生成（`python3 tools/gen_backlog.py`），请勿手改本文件。
 
@@ -25,7 +25,7 @@ S06   M1  G0a 实机：专用 kb-lab、离线探针、无登录              <- 
 S07   M1  G0b 实机：官方登录与有限真实探针                     <- S06
 O01   M2  Job manifest 校验与 request_key 幂等提交      <- P02
 O02   M2  SQLite 状态机、写前意图与追加事件                   <- O01
-O03   M2  Fake supervisor、mock agent 与 null-stub <- P02
+O03   M2  Fake supervisor、fake evaluator 与 null- <- P02
 O04   M2  CAS 与幂等晋升                              <- O02
 O05   M2  崩溃恢复与 uncertain（CP1–CP8）               <- O02, O04
 O06   M2  重试、审查循环、模式差异、STOP/HALT 与截止守卫           <- O02
@@ -406,23 +406,24 @@ O01
 - 实现方票：不得修改 role:acceptance 产物、可信判定代码与冻结规范。
 - 禁止：push/合并未经 koi 批准、登录、付费、修改全局配置、在 kb-lab 以外运行真实 Agent。
 
-### O03 · Fake supervisor、mock agent 与 null-stub
+### O03 · Fake supervisor、fake evaluator 与 null-stub（含验收设施更新）
 
-`M2` · `area:orchestrator` · `priority:P0` · `role:acceptance` · 依赖：P02
+`M2` · `area:orchestrator` · `priority:P0` · `role:acceptance` · `tcb` · 依赖：P02
 
 #### 目标
-Fake supervisor、mock agent 与 null-stub
+Fake supervisor、fake evaluator 与 null-stub（含验收设施更新）
 
 #### 起点
-只依据规范 §6.3 契约编写，不依赖、不阅读实现方代码。
+只依据规范 §6.3 与 ADR-002 编写，不依赖、不阅读实现方代码。分两个 PR：①验收设施更新（ADR-002 F，标 tcb）；②fake 组件。
 
 #### 依赖
 P02
 
 #### 验收标准
-- [ ] fake supervisor 由场景 `fake_supervisor` 对象驱动，覆盖：成功、失败、超时、额度、认证、畸形输出、未清理、started 无 stopped
-- [ ] null-stub `kb.py` 所有命令退出 1
-- [ ] 只用合成数据；不调用任何真实 provider
+- [ ] PR①：场景 schema 与 scenario-pack 接受 `fake_evaluator`（≤64KB）；kb_scenario_exec 注入 KB_EVALUATOR、KB_FAKE_EVAL_SCRIPT 并移除 KB_MOCK_AGENT_DIR；oracle 不采信 fake 判定；原有回归全部通过
+- [ ] fake supervisor 按场景驱动并合成产物：成功、失败、超时、额度、认证、畸形输出、未清理、started 无 stopped；collect 按 ADR-002 A 返回 artifact_path（非 ok 时为 null）
+- [ ] fake evaluator 实现 inspect / verify / confirm-findings（ADR-002 B），可模拟验证失败、非法产物、畸形响应、超时、确认缺陷、quarantined；保留调用记录
+- [ ] null-stub `kb.py` 所有命令退出 1；只用合成数据，不调用任何真实 provider
 
 #### 交付证据
 - [ ] PR 描述含变更摘要与复现命令（`bash tests/run_all.sh` 或本票指定命令）
@@ -431,6 +432,7 @@ P02
 
 #### 约束
 - 验收方票：作者不得是同一模块实现方票的作者（不同模型家族）。
+- 触及可信基：需跨家族审查并由 koi 批准合并。
 - 禁止：push/合并未经 koi 批准、登录、付费、修改全局配置、在 kb-lab 以外运行真实 Agent。
 
 ### O04 · CAS 与幂等晋升
@@ -441,12 +443,13 @@ P02
 CAS 与幂等晋升
 
 #### 起点
-规范 §5.7；提交点是 O02 schema 中的 promotions 记录。
+规范 §5.7 与 ADR-002 B1、D；提交点是 O02 schema 中的 promotions 记录。
 
 #### 依赖
 O02
 
 #### 验收标准
+- [ ] 只保存 evaluator `inspect` 返回的 repacked 归档；核验 source_sha256 = collect.sha256、repacked_sha256；CAS 复核通过再次 inspect 完成，不自行解析归档
 - [ ] 布局 `cas/sha256/<ab>/<hex>`；临时文件 → fsync → rename → 目录 fsync → SQLite 提交
 - [ ] (job_id, slot) 唯一；同 hash 幂等、不同 hash → quarantined(logic_error)
 - [ ] 单元测试：孤儿、缺失、损坏、重复晋升
@@ -468,7 +471,7 @@ O02
 崩溃恢复与 uncertain（CP1–CP8）
 
 #### 起点
-规范 §5.2–§5.3、§6.1 崩溃注入点。
+规范 §5.2–§5.3、§6.1 崩溃注入点；外部交互只经 KB_SUPERVISOR / KB_EVALUATOR（ADR-002 D）。
 
 #### 依赖
 O02, O04
@@ -495,12 +498,14 @@ O02, O04
 重试、审查循环、模式差异、STOP/HALT 与截止守卫
 
 #### 起点
-规范 §4.2、§5.4、§5.5、§5.8、§5.9。
+规范 §4.2、§5.4、§5.5、§5.8、§5.9；verify 与 confirm-findings 的调用方核验见 ADR-002 B2–B4。
 
 #### 依赖
 O02
 
 #### 验收标准
+- [ ] verify 结果逐项核验（attempt_id、evaluator_id、artifact_hash、checks_total>0、checks_passed≤total）；任何接口异常按 §5.4 映射，绝不视为 PASS
+- [ ] 只有 confirmed 进入修复；disputed 保留；security_disposition=quarantined 使 job 隔离；不可信审查声明不能触发全局 HALT
 - [ ] 评测模式绝不转交 adapter；重试与审查轮数有上限；同一违反重复即 blocked
 - [ ] STOP 排空、HALT 立即拒绝新启动
 - [ ] 截止守卫使用 KB_NOW 可测；全部故障无需真实调用即可复现
@@ -528,7 +533,7 @@ G1 验收场景集（public + 承诺制 holdout）
 O03
 
 #### 验收标准
-- [ ] public 场景覆盖 §9.1 每一适用行，每个场景注明 spec_refs；全部对 null-stub 失败
+- [ ] public 场景覆盖 §9.1 每一适用行与 ADR-002 列出的 8 个回归场景，每个场景注明 spec_refs；全部对 null-stub 失败
 - [ ] holdout ≥3 个：本票只提交其 SHA-256（承诺），内容由作者保管；揭示条件见 O08
 - [ ] 报告 oracle 覆盖范围（O0–O8）与其余仅场景断言的性质；写明同沙箱判定污染风险
 
@@ -549,7 +554,7 @@ O03
 离线 G1 验收（CI）与机器可读结果
 
 #### 起点
-判定使用 rc5 的 `kb-evaltool scenario-judge` 与 oracle（可信代码，不由实现方修改）。
+判定使用 `kb-evaltool scenario-judge` 与 oracle（可信代码，不由实现方修改）；执行设施为 O03 PR① 更新后的版本。
 
 #### 依赖
 O01, O04, O05, O06, O07
@@ -986,7 +991,7 @@ I04
 非 root 编排器接入真实 supervisor
 
 #### 起点
-需独立 ADR。
+需独立 ADR；包含 ADR-002 留给 F01 的部分：真实 supervisor 的 artifact_path 只读交接与快照不可变性、真实 evaluator（kb-evaltool 适配）、mock agent 真实集成。
 
 #### 依赖
 I03

@@ -1,6 +1,6 @@
 {
   "status": "final_draft_not_published",
-  "version": "1.1",
+  "version": "1.2",
   "milestones": {
     "M0": {
       "title": "Repository & Specification",
@@ -279,17 +279,18 @@
     },
     {
       "key": "O03",
-      "title": "[O03] Fake supervisor、mock agent 与 null-stub",
+      "title": "[O03] Fake supervisor、fake evaluator 与 null-stub（含验收设施更新）",
       "milestone": "Offline Orchestrator",
       "labels": [
         "area:orchestrator",
         "priority:P0",
-        "role:acceptance"
+        "role:acceptance",
+        "tcb"
       ],
       "depends_on": [
         "P02"
       ],
-      "body": "## 目标\nFake supervisor、mock agent 与 null-stub\n\n## 起点\n只依据规范 §6.3 契约编写，不依赖、不阅读实现方代码。\n\n## 依赖\nP02\n\n## 验收标准\n- [ ] fake supervisor 由场景 `fake_supervisor` 对象驱动，覆盖：成功、失败、超时、额度、认证、畸形输出、未清理、started 无 stopped\n- [ ] null-stub `kb.py` 所有命令退出 1\n- [ ] 只用合成数据；不调用任何真实 provider\n\n## 交付证据\n- [ ] PR 描述含变更摘要与复现命令（`bash tests/run_all.sh` 或本票指定命令）\n- [ ] 测试输出、已知限制、未验证项写入 PR\n- [ ] 结束状态：VERIFIED / IMPLEMENTED_NOT_VERIFIED / BLOCKED / NOT_STARTED（规则见 CONTRIBUTING §5）\n\n## 约束\n- 验收方票：作者不得是同一模块实现方票的作者（不同模型家族）。\n- 禁止：push/合并未经 koi 批准、登录、付费、修改全局配置、在 kb-lab 以外运行真实 Agent。\n"
+      "body": "## 目标\nFake supervisor、fake evaluator 与 null-stub（含验收设施更新）\n\n## 起点\n只依据规范 §6.3 与 ADR-002 编写，不依赖、不阅读实现方代码。分两个 PR：①验收设施更新（ADR-002 F，标 tcb）；②fake 组件。\n\n## 依赖\nP02\n\n## 验收标准\n- [ ] PR①：场景 schema 与 scenario-pack 接受 `fake_evaluator`（≤64KB）；kb_scenario_exec 注入 KB_EVALUATOR、KB_FAKE_EVAL_SCRIPT 并移除 KB_MOCK_AGENT_DIR；oracle 不采信 fake 判定；原有回归全部通过\n- [ ] fake supervisor 按场景驱动并合成产物：成功、失败、超时、额度、认证、畸形输出、未清理、started 无 stopped；collect 按 ADR-002 A 返回 artifact_path（非 ok 时为 null）\n- [ ] fake evaluator 实现 inspect / verify / confirm-findings（ADR-002 B），可模拟验证失败、非法产物、畸形响应、超时、确认缺陷、quarantined；保留调用记录\n- [ ] null-stub `kb.py` 所有命令退出 1；只用合成数据，不调用任何真实 provider\n\n## 交付证据\n- [ ] PR 描述含变更摘要与复现命令（`bash tests/run_all.sh` 或本票指定命令）\n- [ ] 测试输出、已知限制、未验证项写入 PR\n- [ ] 结束状态：VERIFIED / IMPLEMENTED_NOT_VERIFIED / BLOCKED / NOT_STARTED（规则见 CONTRIBUTING §5）\n\n## 约束\n- 验收方票：作者不得是同一模块实现方票的作者（不同模型家族）。\n- 触及可信基：需跨家族审查并由 koi 批准合并。\n- 禁止：push/合并未经 koi 批准、登录、付费、修改全局配置、在 kb-lab 以外运行真实 Agent。\n"
     },
     {
       "key": "O04",
@@ -303,7 +304,7 @@
       "depends_on": [
         "O02"
       ],
-      "body": "## 目标\nCAS 与幂等晋升\n\n## 起点\n规范 §5.7；提交点是 O02 schema 中的 promotions 记录。\n\n## 依赖\nO02\n\n## 验收标准\n- [ ] 布局 `cas/sha256/<ab>/<hex>`；临时文件 → fsync → rename → 目录 fsync → SQLite 提交\n- [ ] (job_id, slot) 唯一；同 hash 幂等、不同 hash → quarantined(logic_error)\n- [ ] 单元测试：孤儿、缺失、损坏、重复晋升\n\n## 交付证据\n- [ ] PR 描述含变更摘要与复现命令（`bash tests/run_all.sh` 或本票指定命令）\n- [ ] 测试输出、已知限制、未验证项写入 PR\n- [ ] 结束状态：VERIFIED / IMPLEMENTED_NOT_VERIFIED / BLOCKED / NOT_STARTED（规则见 CONTRIBUTING §5）\n\n## 约束\n- 实现方票：不得修改 role:acceptance 产物、可信判定代码与冻结规范。\n- 禁止：push/合并未经 koi 批准、登录、付费、修改全局配置、在 kb-lab 以外运行真实 Agent。\n"
+      "body": "## 目标\nCAS 与幂等晋升\n\n## 起点\n规范 §5.7 与 ADR-002 B1、D；提交点是 O02 schema 中的 promotions 记录。\n\n## 依赖\nO02\n\n## 验收标准\n- [ ] 只保存 evaluator `inspect` 返回的 repacked 归档；核验 source_sha256 = collect.sha256、repacked_sha256；CAS 复核通过再次 inspect 完成，不自行解析归档\n- [ ] 布局 `cas/sha256/<ab>/<hex>`；临时文件 → fsync → rename → 目录 fsync → SQLite 提交\n- [ ] (job_id, slot) 唯一；同 hash 幂等、不同 hash → quarantined(logic_error)\n- [ ] 单元测试：孤儿、缺失、损坏、重复晋升\n\n## 交付证据\n- [ ] PR 描述含变更摘要与复现命令（`bash tests/run_all.sh` 或本票指定命令）\n- [ ] 测试输出、已知限制、未验证项写入 PR\n- [ ] 结束状态：VERIFIED / IMPLEMENTED_NOT_VERIFIED / BLOCKED / NOT_STARTED（规则见 CONTRIBUTING §5）\n\n## 约束\n- 实现方票：不得修改 role:acceptance 产物、可信判定代码与冻结规范。\n- 禁止：push/合并未经 koi 批准、登录、付费、修改全局配置、在 kb-lab 以外运行真实 Agent。\n"
     },
     {
       "key": "O05",
@@ -318,7 +319,7 @@
         "O02",
         "O04"
       ],
-      "body": "## 目标\n崩溃恢复与 uncertain（CP1–CP8）\n\n## 起点\n规范 §5.2–§5.3、§6.1 崩溃注入点。\n\n## 依赖\nO02, O04\n\n## 验收标准\n- [ ] 实现 KB_CRASHPOINT 全部 8 个注入点\n- [ ] recover 只依据 supervisor verdict；uncertain 不晋升、不续用、换新 attempt\n- [ ] 实现方自测可用 O03 的 fake，但正式验收只看 O08\n\n## 交付证据\n- [ ] PR 描述含变更摘要与复现命令（`bash tests/run_all.sh` 或本票指定命令）\n- [ ] 测试输出、已知限制、未验证项写入 PR\n- [ ] 结束状态：VERIFIED / IMPLEMENTED_NOT_VERIFIED / BLOCKED / NOT_STARTED（规则见 CONTRIBUTING §5）\n\n## 约束\n- 实现方票：不得修改 role:acceptance 产物、可信判定代码与冻结规范。\n- 禁止：push/合并未经 koi 批准、登录、付费、修改全局配置、在 kb-lab 以外运行真实 Agent。\n"
+      "body": "## 目标\n崩溃恢复与 uncertain（CP1–CP8）\n\n## 起点\n规范 §5.2–§5.3、§6.1 崩溃注入点；外部交互只经 KB_SUPERVISOR / KB_EVALUATOR（ADR-002 D）。\n\n## 依赖\nO02, O04\n\n## 验收标准\n- [ ] 实现 KB_CRASHPOINT 全部 8 个注入点\n- [ ] recover 只依据 supervisor verdict；uncertain 不晋升、不续用、换新 attempt\n- [ ] 实现方自测可用 O03 的 fake，但正式验收只看 O08\n\n## 交付证据\n- [ ] PR 描述含变更摘要与复现命令（`bash tests/run_all.sh` 或本票指定命令）\n- [ ] 测试输出、已知限制、未验证项写入 PR\n- [ ] 结束状态：VERIFIED / IMPLEMENTED_NOT_VERIFIED / BLOCKED / NOT_STARTED（规则见 CONTRIBUTING §5）\n\n## 约束\n- 实现方票：不得修改 role:acceptance 产物、可信判定代码与冻结规范。\n- 禁止：push/合并未经 koi 批准、登录、付费、修改全局配置、在 kb-lab 以外运行真实 Agent。\n"
     },
     {
       "key": "O06",
@@ -332,7 +333,7 @@
       "depends_on": [
         "O02"
       ],
-      "body": "## 目标\n重试、审查循环、模式差异、STOP/HALT 与截止守卫\n\n## 起点\n规范 §4.2、§5.4、§5.5、§5.8、§5.9。\n\n## 依赖\nO02\n\n## 验收标准\n- [ ] 评测模式绝不转交 adapter；重试与审查轮数有上限；同一违反重复即 blocked\n- [ ] STOP 排空、HALT 立即拒绝新启动\n- [ ] 截止守卫使用 KB_NOW 可测；全部故障无需真实调用即可复现\n\n## 交付证据\n- [ ] PR 描述含变更摘要与复现命令（`bash tests/run_all.sh` 或本票指定命令）\n- [ ] 测试输出、已知限制、未验证项写入 PR\n- [ ] 结束状态：VERIFIED / IMPLEMENTED_NOT_VERIFIED / BLOCKED / NOT_STARTED（规则见 CONTRIBUTING §5）\n\n## 约束\n- 实现方票：不得修改 role:acceptance 产物、可信判定代码与冻结规范。\n- 禁止：push/合并未经 koi 批准、登录、付费、修改全局配置、在 kb-lab 以外运行真实 Agent。\n"
+      "body": "## 目标\n重试、审查循环、模式差异、STOP/HALT 与截止守卫\n\n## 起点\n规范 §4.2、§5.4、§5.5、§5.8、§5.9；verify 与 confirm-findings 的调用方核验见 ADR-002 B2–B4。\n\n## 依赖\nO02\n\n## 验收标准\n- [ ] verify 结果逐项核验（attempt_id、evaluator_id、artifact_hash、checks_total>0、checks_passed≤total）；任何接口异常按 §5.4 映射，绝不视为 PASS\n- [ ] 只有 confirmed 进入修复；disputed 保留；security_disposition=quarantined 使 job 隔离；不可信审查声明不能触发全局 HALT\n- [ ] 评测模式绝不转交 adapter；重试与审查轮数有上限；同一违反重复即 blocked\n- [ ] STOP 排空、HALT 立即拒绝新启动\n- [ ] 截止守卫使用 KB_NOW 可测；全部故障无需真实调用即可复现\n\n## 交付证据\n- [ ] PR 描述含变更摘要与复现命令（`bash tests/run_all.sh` 或本票指定命令）\n- [ ] 测试输出、已知限制、未验证项写入 PR\n- [ ] 结束状态：VERIFIED / IMPLEMENTED_NOT_VERIFIED / BLOCKED / NOT_STARTED（规则见 CONTRIBUTING §5）\n\n## 约束\n- 实现方票：不得修改 role:acceptance 产物、可信判定代码与冻结规范。\n- 禁止：push/合并未经 koi 批准、登录、付费、修改全局配置、在 kb-lab 以外运行真实 Agent。\n"
     },
     {
       "key": "O07",
@@ -346,7 +347,7 @@
       "depends_on": [
         "O03"
       ],
-      "body": "## 目标\nG1 验收场景集（public + 承诺制 holdout）\n\n## 起点\n场景格式规范 §6.5；矩阵 §9.1。作者与 O01/O02/O04/O05/O06 的作者不同家族。\n\n## 依赖\nO03\n\n## 验收标准\n- [ ] public 场景覆盖 §9.1 每一适用行，每个场景注明 spec_refs；全部对 null-stub 失败\n- [ ] holdout ≥3 个：本票只提交其 SHA-256（承诺），内容由作者保管；揭示条件见 O08\n- [ ] 报告 oracle 覆盖范围（O0–O8）与其余仅场景断言的性质；写明同沙箱判定污染风险\n\n## 交付证据\n- [ ] PR 描述含变更摘要与复现命令（`bash tests/run_all.sh` 或本票指定命令）\n- [ ] 测试输出、已知限制、未验证项写入 PR\n- [ ] 结束状态：VERIFIED / IMPLEMENTED_NOT_VERIFIED / BLOCKED / NOT_STARTED（规则见 CONTRIBUTING §5）\n\n## 约束\n- 验收方票：作者不得是同一模块实现方票的作者（不同模型家族）。\n- 禁止：push/合并未经 koi 批准、登录、付费、修改全局配置、在 kb-lab 以外运行真实 Agent。\n"
+      "body": "## 目标\nG1 验收场景集（public + 承诺制 holdout）\n\n## 起点\n场景格式规范 §6.5；矩阵 §9.1。作者与 O01/O02/O04/O05/O06 的作者不同家族。\n\n## 依赖\nO03\n\n## 验收标准\n- [ ] public 场景覆盖 §9.1 每一适用行与 ADR-002 列出的 8 个回归场景，每个场景注明 spec_refs；全部对 null-stub 失败\n- [ ] holdout ≥3 个：本票只提交其 SHA-256（承诺），内容由作者保管；揭示条件见 O08\n- [ ] 报告 oracle 覆盖范围（O0–O8）与其余仅场景断言的性质；写明同沙箱判定污染风险\n\n## 交付证据\n- [ ] PR 描述含变更摘要与复现命令（`bash tests/run_all.sh` 或本票指定命令）\n- [ ] 测试输出、已知限制、未验证项写入 PR\n- [ ] 结束状态：VERIFIED / IMPLEMENTED_NOT_VERIFIED / BLOCKED / NOT_STARTED（规则见 CONTRIBUTING §5）\n\n## 约束\n- 验收方票：作者不得是同一模块实现方票的作者（不同模型家族）。\n- 禁止：push/合并未经 koi 批准、登录、付费、修改全局配置、在 kb-lab 以外运行真实 Agent。\n"
     },
     {
       "key": "O08",
@@ -363,7 +364,7 @@
         "O06",
         "O07"
       ],
-      "body": "## 目标\n离线 G1 验收（CI）与机器可读结果\n\n## 起点\n判定使用 rc5 的 `kb-evaltool scenario-judge` 与 oracle（可信代码，不由实现方修改）。\n\n## 依赖\nO01, O04, O05, O06, O07\n\n## 验收标准\n- [ ] 揭示顺序：先给被测 commit 打 tag 冻结（`g1-candidate-N`），再公开 holdout 并校验承诺哈希，然后运行；顺序或哈希不符即本次隐藏验收无效\n- [ ] \"首次隐藏验收成绩\"只属于揭示前冻结的那个 commit；揭示后的修复只能报告为\"揭示后通过\"，不得覆盖首次成绩\n- [ ] CI 运行全部 public 场景与已揭示的 holdout；结果绑定被测 commit、套件哈希、判定代码哈希\n- [ ] 输出机器可读结果：每场景 verdict、oracle 结果；性质分为 VERIFIED_BY_TRUSTED_ORACLE / SCENARIO_ASSERTED_ONLY\n- [ ] 未通过或有争议的项不标 VERIFIED；\"编排器 + 真实 supervisor\" 固定为 NOT_STARTED\n\n## 交付证据\n- [ ] PR 描述含变更摘要与复现命令（`bash tests/run_all.sh` 或本票指定命令）\n- [ ] 测试输出、已知限制、未验证项写入 PR\n- [ ] 结束状态：VERIFIED / IMPLEMENTED_NOT_VERIFIED / BLOCKED / NOT_STARTED（规则见 CONTRIBUTING §5）\n\n## 约束\n- 禁止：push/合并未经 koi 批准、登录、付费、修改全局配置、在 kb-lab 以外运行真实 Agent。\n"
+      "body": "## 目标\n离线 G1 验收（CI）与机器可读结果\n\n## 起点\n判定使用 `kb-evaltool scenario-judge` 与 oracle（可信代码，不由实现方修改）；执行设施为 O03 PR① 更新后的版本。\n\n## 依赖\nO01, O04, O05, O06, O07\n\n## 验收标准\n- [ ] 揭示顺序：先给被测 commit 打 tag 冻结（`g1-candidate-N`），再公开 holdout 并校验承诺哈希，然后运行；顺序或哈希不符即本次隐藏验收无效\n- [ ] \"首次隐藏验收成绩\"只属于揭示前冻结的那个 commit；揭示后的修复只能报告为\"揭示后通过\"，不得覆盖首次成绩\n- [ ] CI 运行全部 public 场景与已揭示的 holdout；结果绑定被测 commit、套件哈希、判定代码哈希\n- [ ] 输出机器可读结果：每场景 verdict、oracle 结果；性质分为 VERIFIED_BY_TRUSTED_ORACLE / SCENARIO_ASSERTED_ONLY\n- [ ] 未通过或有争议的项不标 VERIFIED；\"编排器 + 真实 supervisor\" 固定为 NOT_STARTED\n\n## 交付证据\n- [ ] PR 描述含变更摘要与复现命令（`bash tests/run_all.sh` 或本票指定命令）\n- [ ] 测试输出、已知限制、未验证项写入 PR\n- [ ] 结束状态：VERIFIED / IMPLEMENTED_NOT_VERIFIED / BLOCKED / NOT_STARTED（规则见 CONTRIBUTING §5）\n\n## 约束\n- 禁止：push/合并未经 koi 批准、登录、付费、修改全局配置、在 kb-lab 以外运行真实 Agent。\n"
     },
     {
       "key": "B01",
@@ -597,7 +598,7 @@
       "depends_on": [
         "I03"
       ],
-      "body": "## 目标\n非 root 编排器接入真实 supervisor\n\n## 起点\n需独立 ADR。\n\n## 依赖\nI03\n\n## 验收标准\n- [ ] 最小权限固定接口，不授予任意 sudo/systemd\n- [ ] 集成故障注入与边界验收通过后才启用\n- [ ] 不影响已验收的 relay\n\n## 交付证据\n- [ ] PR 描述含变更摘要与复现命令（`bash tests/run_all.sh` 或本票指定命令）\n- [ ] 测试输出、已知限制、未验证项写入 PR\n- [ ] 结束状态：VERIFIED / IMPLEMENTED_NOT_VERIFIED / BLOCKED / NOT_STARTED（规则见 CONTRIBUTING §5）\n\n## 约束\n- 触及可信基：需跨家族审查并由 koi 批准合并。\n- 禁止：push/合并未经 koi 批准、登录、付费、修改全局配置、在 kb-lab 以外运行真实 Agent。\n"
+      "body": "## 目标\n非 root 编排器接入真实 supervisor\n\n## 起点\n需独立 ADR；包含 ADR-002 留给 F01 的部分：真实 supervisor 的 artifact_path 只读交接与快照不可变性、真实 evaluator（kb-evaltool 适配）、mock agent 真实集成。\n\n## 依赖\nI03\n\n## 验收标准\n- [ ] 最小权限固定接口，不授予任意 sudo/systemd\n- [ ] 集成故障注入与边界验收通过后才启用\n- [ ] 不影响已验收的 relay\n\n## 交付证据\n- [ ] PR 描述含变更摘要与复现命令（`bash tests/run_all.sh` 或本票指定命令）\n- [ ] 测试输出、已知限制、未验证项写入 PR\n- [ ] 结束状态：VERIFIED / IMPLEMENTED_NOT_VERIFIED / BLOCKED / NOT_STARTED（规则见 CONTRIBUTING §5）\n\n## 约束\n- 触及可信基：需跨家族审查并由 koi 批准合并。\n- 禁止：push/合并未经 koi 批准、登录、付费、修改全局配置、在 kb-lab 以外运行真实 Agent。\n"
     },
     {
       "key": "F02",
