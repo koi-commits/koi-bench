@@ -219,8 +219,22 @@ if ($Stage -in @('RunG1', 'RunG2', 'RunPilot')) {
 
 if ($Stage -eq 'Export') { Export; exit 0 }
 
+function HaltVerdict([int]$rc, [string[]]$lines) {
+    # True only if wsl.exe exited 0 AND the supervisor JSON says complete is the boolean true.
+    # Anything else (non-zero exit, unparsable output, complete missing or not true) is NOT verified.
+    if ($rc -ne 0) { return $false }
+    try { $j = ($lines -join "`n") | ConvertFrom-Json } catch { return $false }
+    return (($j -is [System.Management.Automation.PSCustomObject]) -and ($j.complete -is [bool]) -and $j.complete)
+}
+
 if ($Stage -eq 'Halt') {
-    & wsl.exe -d $Distro -u root -- /usr/local/sbin/kb-supervisor halt
-    Write-Host 'HALT written; all kb units stopped. Remove /var/lib/kb/HALT inside kb-lab only after review.'
-    exit 0
+    $haltOut = @(& wsl.exe -d $Distro -u root -- /usr/local/sbin/kb-supervisor halt)
+    $haltRc = [int]$LASTEXITCODE
+    $haltOut | Out-Host
+    if (HaltVerdict $haltRc $haltOut) {
+        Write-Host 'HALT written; all kb units stopped. Remove /var/lib/kb/HALT inside kb-lab only after review.'
+        exit 0
+    }
+    Write-Host 'HALT marker written but stop NOT verified; inspect kb-lab manually' -ForegroundColor Red
+    exit 1
 }

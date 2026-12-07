@@ -525,7 +525,8 @@ def cmd_halt():
     # phase 2 takes the same Lock, which waits for any in-flight launch to finish registering (launch holds the
     # Lock until systemd-run returns; sbx-run holds it for the whole run), then stops those units. Launches
     # that start after phase 1 see HALT inside the Lock and refuse.
-    # The result is only "complete" if every enumeration succeeded and, after phase 2, no unit is still active.
+    # The result is only "complete" if every enumeration succeeded, no stop failed and, after phase 2, no unit
+    # is still active.
     # The HALT marker stays in place whatever the outcome; an incomplete halt exits 4 after printing the report.
     fsync_write(KB + "/HALT", str(time.time()).encode())
     phase1, fail1, err1 = halt_stop_all()
@@ -534,9 +535,11 @@ def cmd_halt():
     rows, err3 = list_kb_units()
     remaining = sorted(u for u, state in rows if state in ACTIVE_STATES)
     errors = err1 + err2 + err3
-    complete = errors == 0 and not remaining
+    stop_failures = sorted(set(fail1 + fail2))
+    # A failed stop is an anomaly that needs human review even if the unit is inactive by the time we look.
+    complete = errors == 0 and not remaining and not stop_failures
     emit({"halt_marker": True, "complete": complete, "phase1": phase1, "phase2": phase2,
-          "stop_failures": sorted(set(fail1 + fail2)), "enumeration_errors": errors, "remaining": remaining,
+          "stop_failures": stop_failures, "enumeration_errors": errors, "remaining": remaining,
           "stopped_units": sorted(set(phase1 + phase2))})
     if not complete:
         die(4, "halt incomplete")
