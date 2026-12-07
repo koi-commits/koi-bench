@@ -594,7 +594,7 @@ def evaluate(results, required):
                 or not isinstance(r.get("id"), str) or not isinstance(r.get("critical", True), bool):
             fail.append("malformed_record")
             continue
-        if r["result"] not in VALID_RESULTS:
+        if not isinstance(r["result"], str) or r["result"] not in VALID_RESULTS:
             fail.append("unknown_result:%s" % r["id"])
             continue
         if r["id"] in by:
