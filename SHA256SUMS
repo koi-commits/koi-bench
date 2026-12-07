@@ -13,7 +13,7 @@ e1947292b097a47ef4b25a0f1bf6eae4ecfbbe6a44a8bddd8545f306b94ded39  ./baseline/koi
 5793f3e125d85b5428c0bf5fe66593993c3c6d079517540721312a140ac81902  ./baseline/koi-bench-rc5.zip
 89554c2e0ef98d5ccefb1398ae2fb7e877207b840fbb8e88a14ab3d0654cec65  ./baseline/rc4.SHA256SUMS
 230f5ad918a76a10f0f4d11b3d1768d22f534fac064a5f00e5f62a9b4a50875d  ./baseline/rc5.SHA256SUMS
-1becf8a7681dfe3993abb279763c22ee53c9ac6e87db643e129629e50aeca55f  ./docs/adr/ADR-001-incremental-development.md
+996c4548b8a2e5f1490790bd828fe68a8c32772846d90dfb908fa980eaf8158d  ./docs/adr/ADR-001-incremental-development.md
 1043371cc6e7b59c9cc8be53e46be4eb7b98f897263f6b7fc9cc6f69af14eeda  ./docs/spec/FROZEN.md
 cf876b40760ec10157a5df447cd196751e675b756d2d55dc6407fc43c6ef4c10  ./g0/g0-host.ps1
 a43d2488e0f6756e81d06c14d0eb1ddd7df4446318dc276945e0b1419b365f69  ./g0/kb-probe
