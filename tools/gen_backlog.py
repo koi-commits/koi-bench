@@ -92,7 +92,7 @@ doc = {"status": "final_draft_not_published", "version": "1.1",
        "issues": [{"key": i["key"], "title": "[%s] %s" % (i["key"], i["title"]),
                    "milestone": ms_title[i["ms"]], "labels": i["labels"], "depends_on": i["deps"],
                    "body": body(i)} for i in ISSUES]}
-with open(os.path.join(ROOT, "backlog", "issues.json"), "w") as f:
+with open(os.path.join(ROOT, "backlog", "issues.json"), "w", encoding="utf-8", newline="\n") as f:
     json.dump(doc, f, ensure_ascii=False, indent=2)
 
 md = ["# koi-bench Backlog v1.1", "",
@@ -117,6 +117,6 @@ for i in ISSUES:
     md += ["### %s · %s" % (i["key"], i["title"]), "",
            "`%s` · %s · 依赖：%s" % (i["ms"], " · ".join("`%s`" % l for l in i["labels"]), ", ".join(i["deps"]) or "无"), "",
            body(i).replace("## ", "#### ")]
-with open(os.path.join(ROOT, "backlog", "BACKLOG.md"), "w") as f:
+with open(os.path.join(ROOT, "backlog", "BACKLOG.md"), "w", encoding="utf-8", newline="\n") as f:
     f.write("\n".join(md))
 print("OK: %d issues, %d milestones, %d labels; topological order: %s" % (len(ISSUES), len(MILESTONES), len(LABELS), " ".join(order)))

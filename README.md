@@ -21,3 +21,8 @@
 | `CONTRIBUTING.md` | 贡献流程与两类执行的区别 |
 
 快速检查：`bash tests/run_all.sh`
+
+## 校验基线
+
+根目录 SHA256SUMS 描述 tag spec-v0.1.0 时的文件，不随 main 更新。核验：git checkout spec-v0.1.0 && sha256sum -c SHA256SUMS；
+rc5 原始文件：git checkout rc5 && sha256sum -c baseline/rc5.SHA256SUMS。

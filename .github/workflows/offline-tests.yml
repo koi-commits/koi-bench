@@ -1,0 +1,21 @@
+name: offline-tests
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  offline-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: offline regression (Linux only)
+        run: bash tests/run_all.sh
+      - name: backlog is generated, not hand-edited
+        run: |
+          python3 tools/gen_backlog.py
+          git diff --exit-code -- backlog/issues.json backlog/BACKLOG.md
