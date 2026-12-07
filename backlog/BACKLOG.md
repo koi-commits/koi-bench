@@ -414,15 +414,16 @@ O01
 Fake supervisor、fake evaluator 与 null-stub（含验收设施更新）
 
 #### 起点
-只依据规范 §6.3 与 ADR-002 编写，不依赖、不阅读实现方代码。分两个 PR：①验收设施更新（ADR-002 F，标 tcb）；②fake 组件。
+只依据规范 §6.3 与 ADR-002 编写，不依赖、不阅读实现方代码。分两个 PR（ADR-002 F 规定的一票一 PR 例外，PR② 关票）：①验收设施更新（ADR-002 F，标 tcb）；②fake 组件。
 
 #### 依赖
 P02
 
 #### 验收标准
 - [ ] PR①：场景 schema 与 scenario-pack 接受 `fake_evaluator`（≤64KB）；kb_scenario_exec 注入 KB_EVALUATOR、KB_FAKE_EVAL_SCRIPT 并移除 KB_MOCK_AGENT_DIR；oracle 不采信 fake 判定；原有回归全部通过
+- [ ] PR①：列出场景包成员，证明 `suite/fake-evaluator/fake_evaluator.py` 已打包且 SHA-256 与仓库一致；FAILURE_CATEGORIES（O7）补入 infra_crash；oracle O3 校验验证记录的 artifact_hash、evaluator_id 与 checks 一致性（ADR-002 F6–F8）
 - [ ] fake supervisor 按场景驱动并合成产物：成功、失败、超时、额度、认证、畸形输出、未清理、started 无 stopped；collect 按 ADR-002 A 返回 artifact_path（非 ok 时为 null）
-- [ ] fake evaluator 实现 inspect / verify / confirm-findings（ADR-002 B），可模拟验证失败、非法产物、畸形响应、超时、确认缺陷、quarantined；保留调用记录
+- [ ] fake evaluator 实现 inspect / verify / confirm-findings（ADR-002 B1–B4 的完整 schema），可模拟验证失败、零检查项 invalid、非法产物、缺字段与畸形响应、超时、确认缺陷、哈希绑定不符、quarantined、可信告警写 HALT；保留调用记录
 - [ ] null-stub `kb.py` 所有命令退出 1；只用合成数据，不调用任何真实 provider
 
 #### 交付证据
@@ -478,7 +479,7 @@ O02, O04
 
 #### 验收标准
 - [ ] 实现 KB_CRASHPOINT 全部 8 个注入点
-- [ ] recover 只依据 supervisor verdict；uncertain 不晋升、不续用、换新 attempt
+- [ ] attempt 状态的恢复只依据 supervisor verdict；CAS 恢复按 §5.7 恢复表，对象完整性通过 evaluator `inspect` 复核（ADR-002 B1）；uncertain 不晋升、不续用、换新 attempt
 - [ ] 实现方自测可用 O03 的 fake，但正式验收只看 O08
 
 #### 交付证据
@@ -504,7 +505,8 @@ O02, O04
 O02
 
 #### 验收标准
-- [ ] verify 结果逐项核验（attempt_id、evaluator_id、artifact_hash、checks_total>0、checks_passed≤total）；任何接口异常按 §5.4 映射，绝不视为 PASS
+- [ ] verify 按 ADR-002 B2 核验 schema 与一致性规则（pass ⇔ checks_total>0 且 passed==total；零检查项 invalid 是业务结论）；业务结论与接口错误分别映射，接口异常绝不视为 PASS
+- [ ] inspect 与 confirm-findings 按 B1/B3 核验完整 schema；confirm-findings 采信前核对 review_artifact_hash（原始归档字节哈希）与 target_artifact_hash（CAS 键）；可信告警时停止启动并确认 HALT 已生效，未生效则 fail closed
 - [ ] 只有 confirmed 进入修复；disputed 保留；security_disposition=quarantined 使 job 隔离；不可信审查声明不能触发全局 HALT
 - [ ] 评测模式绝不转交 adapter；重试与审查轮数有上限；同一违反重复即 blocked
 - [ ] STOP 排空、HALT 立即拒绝新启动
@@ -533,7 +535,7 @@ G1 验收场景集（public + 承诺制 holdout）
 O03
 
 #### 验收标准
-- [ ] public 场景覆盖 §9.1 每一适用行与 ADR-002 列出的 8 个回归场景，每个场景注明 spec_refs；全部对 null-stub 失败
+- [ ] public 场景覆盖 §9.1 每一适用行与 ADR-002 列出的 12 个回归场景，每个场景注明 spec_refs；全部对 null-stub 失败
 - [ ] holdout ≥3 个：本票只提交其 SHA-256（承诺），内容由作者保管；揭示条件见 O08
 - [ ] 报告 oracle 覆盖范围（O0–O8）与其余仅场景断言的性质；写明同沙箱判定污染风险
 
@@ -998,6 +1000,7 @@ I03
 
 #### 验收标准
 - [ ] 最小权限固定接口，不授予任意 sudo/systemd
+- [ ] artifact_path 交接：路径限制在 supervisor 专属只读目录，编排器 uid 只有读权限，快照写入后不可变（验收需有越权写入与替换的反例）
 - [ ] 集成故障注入与边界验收通过后才启用
 - [ ] 不影响已验收的 relay
 

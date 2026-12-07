@@ -1,6 +1,6 @@
 # ADR-002：编排器外部接口（supervisor collect、evaluator 契约、验收设施）
 
-- 状态：提议（技术负责人起草，副负责人 ChatGPT 审查结论为 ACCEPT WITH AMENDMENTS，本文已纳入全部修订）；待 koi 在 PR 中批准
+- 状态：提议（技术负责人起草，副负责人 ChatGPT 审查结论为 ACCEPT WITH AMENDMENTS，本文已纳入全部修订）；修订 2 纳入 Codex 对 PR #39 的审查（5 项 confirmed_defect、1 项 advisory）；待 koi 在 PR 中批准
 - 决策人：koi；起草：Claude；审查：ChatGPT
 - 日期：2026-12-08
 - 范围：只补齐接口契约，不改变总体架构、威胁模型和既有安全门禁。本文批准的是接口设计，不代表代码已验收，也不授权真实账户接入或无人值守执行。
@@ -50,25 +50,49 @@ M2 阶段只由 fake supervisor 实现这些规则，不修改现有的特权 su
 
 补充规则：
 
-- `ok=false` 时，`canonical_hash`、`repacked_path`、`repacked_sha256` 必须为 `null`，不返回任何可以晋升的产物。
-- 字段无效或缺失时，按 schema 填 `null`，调用方不得自行猜测。
+**B1 响应 schema（调用方逐项核验，任一不符即为接口错误）**：
+
+- 上表 10 个字段**必须全部出现**，不允许缺键；出现未列出的字段也视为违反 schema。`null` 只允许出现在下面明确允许的位置，"缺失"与"`null`"不等价。
+- `ok`：布尔值。`reasons`：字符串列表；`ok=true` 时必须为空，`ok=false` 时必须非空。
+- `source_sha256`：始终为 64 位小写十六进制，不允许 `null`（evaluator 读不到文件属于接口错误，不是 `ok=false`）。
+- `ok=true` 时，`canonical_hash`（`sha256:` + 64 位十六进制）、`repacked_path`（绝对路径）、`repacked_sha256`（64 位十六进制）都必须非 `null` 且格式正确；`ok=false` 时三者必须为 `null`，不返回任何可以晋升的产物。
+- `claim_status` ∈ {`valid`, `absent`, `malformed`}（§4.4）；只有 `valid` 时 `claim` 为对象，否则为 `null`。
+- `findings_status` ∈ {`valid`, `absent`, `malformed`}。
+- `security_alerts`：**必须是列表**，`[]` 表示可信检查确实没有告警；字段缺失或不是列表都是接口错误，绝不能当作"无告警"。每项为 `{"kind": ..., "detail": ...}`，`kind` ∈ {`canary_hit`, `secret_fingerprint_hit`, `other`}。`security_alerts` 非空时 `ok` 必须为 `false`。
+
+**安全告警与 HALT（§5.6、§5.9）**：
+
+- 按 §5.9，只有可信组件才能写 HALT。`kind` 为 `canary_hit` 或 `secret_fingerprint_hit` 时，**由可信 evaluator 在返回响应之前写入 HALT**；编排器不写 HALT。
+- 编排器收到这两类告警后：立即停止启动新的 attempt，不晋升该产物，job 进入 `quarantined`，然后通过 `KB_SUPERVISOR status` 确认 HALT 已生效。HALT 未生效属于接口错误，编排器按 STOP 处理（fail closed）并在报告中标为安全事件。
+- fake evaluator 在 fake 世界中模拟"写入 HALT"这一可信动作；真实实现归入 F01。
 - **CAS 对象的复核也通过 `inspect` 完成**：对 CAS 对象再执行一次 `inspect`，比较 `canonical_hash`。O04 不得另写一套归档解析逻辑。
 
 **B2. `verify <artifact_path> <evaluator_id> <attempt_id>`**
 
 - `artifact_path` 必须是 `inspect` 返回的 `repacked_path` 或 CAS 对象。
-- 返回完整的 §4.6 验证记录，其中 `artifact_hash` 等于该产物的 `canonical_hash`。
+- 返回完整的 §4.6 验证记录，其中 `artifact_hash` 等于该产物的 `canonical_hash`。§4.6 的字段必须全部出现，不允许未知字段。
 
-调用方必须逐项核验：
+**一致性规则**（违反任一条即为接口错误）：
 
-- `attempt_id` 与本次请求一致；
-- `evaluator_id` 与本 job 一致；
-- `artifact_hash` 与被验证的产物一致；
-- `checks_total > 0`；
-- `checks_passed <= checks_total`；
-- `pass` 必须意味着全部必需检查都通过。
+- `attempt_id` 与本次请求一致；`evaluator_id` 与本 job 一致；`artifact_hash` 与被验证产物的 `canonical_hash` 一致；
+- `status` ∈ {`pass`, `fail`, `invalid`, `infra_error`, `timeout`}；`checks_total`、`checks_passed` 为非负整数（不能是 bool），且 `0 <= checks_passed <= checks_total`；
+- `status=pass` ⇔ `checks_total > 0` 且 `checks_passed == checks_total`。本接口没有"可选检查"，"全部必需检查通过"就是这条机械等式；
+- `status=fail` ⇒ `checks_total > 0` 且 `checks_passed < checks_total`；
+- `checks_total == 0` ⇒ `status` ∈ {`invalid`, `infra_error`, `timeout`}。零检查项的 `invalid` 是 §4.6 规定的**合法业务结论**，不是接口错误。
 
-任何一项不满足，按接口错误处理。其他 attempt 的 PASS 不得复用。真实 evaluator 只接受预先注册的 `evaluator_id`，绝不能把它解释为命令或脚本路径。
+**业务结论的映射**（退出码 0、通过上述核验之后）：
+
+| `status` | 处理 |
+|---|---|
+| `pass` | 满足 §5.6 其余条件时，可成为 `accepted_artifact` |
+| `fail` | `failure_category=task_failure` |
+| `invalid` | `failure_category=invalid_output` |
+| `timeout` | `failure_category=timeout` |
+| `infra_error` | `failure_category=infra_crash` |
+
+这些都按 §5.4 各模式的规则处理（重试、记录、不计成绩）。只有违反 schema 或一致性规则、以及 B4 列出的情况，才是接口错误。
+
+其他 attempt 的 PASS 不得复用。真实 evaluator 只接受预先注册的 `evaluator_id`，绝不能把它解释为命令或脚本路径。
 
 **B3. `confirm-findings <review_artifact_path> <target_artifact_path>`**
 
@@ -77,6 +101,16 @@ M2 阶段只由 fake supervisor 实现这些规则，不修改现有的特权 su
  "confirmed": [{"id": "F-001", "violations": ["O1"], "evidence_refs": []}],
  "advisory": [], "disputed": [], "security_disposition": "clear", "security_alerts": []}
 ```
+
+**参数与哈希口径（审查证据绑定）**：
+
+- `.kb/findings.json` 只存在于原始归档中，规范化归档会剥离 `.kb/`（§4.7、§5.6）。因此 `review_artifact_path` **必须是审查 attempt 的原始归档**：即 `collect` 返回、且已经过 `inspect`（`ok=true`）的那一份。编排器只按字节保存它（`evidence/raw/sha256/<ab>/<hex>`），只做字节复制和字节 SHA-256，不解析内容。
+- `target_artifact_path` **必须是被审查产物的 CAS 对象**。
+- `review_artifact_hash` = `"sha256:"` + 原始审查归档的字节 SHA-256。它必须同时等于该审查 attempt 的 `collect.sha256` 和 `inspect.source_sha256`。
+- `target_artifact_hash` = 被审查产物的规范化哈希（§4.7），必须等于该产物在 CAS 中的键。
+- 调用方在采信 `confirmed`、`advisory`、`disputed` 或 `security_disposition` 之前，必须同时核对这两个哈希；任一不符即为接口错误，不得采信任何内容。
+
+**响应 schema**：所有字段必须出现；`confirmed`、`advisory`、`disputed`、`security_alerts` 必须是列表；`confirmed` 每项必须含 `id`、非空 `violations`、`evidence_refs`。`security_alerts` 的规则与 B1 相同（包括 HALT 的处理）；`security_alerts` 非空时 `security_disposition` 必须为 `quarantined`。
 
 `security_disposition` 的取值：
 
@@ -94,8 +128,9 @@ M2 阶段只由 fake supervisor 实现这些规则，不修改现有的特权 su
 **B4. 退出码**
 
 - 退出码 0 表示接口调用成功，业务结论看 JSON。例如 `verify` 返回 `status=fail`、`inspect` 返回 `ok=false`，退出码都是 0。
-- 以下情况都属于接口或基础设施错误：非零退出码、超时、没有输出、JSON 畸形、违反 schema。
-- 这些错误按 §5.4 已有的 `failure_category` 映射（`unclassified`、`infra_crash` 等），**不新增**状态枚举。
+- 以下情况都属于接口或基础设施错误：非零退出码、超时、没有输出、JSON 畸形（包括重复键、NaN、Infinity）、违反 B1–B3 的 schema 或一致性规则、哈希绑定不符。
+- 这些错误统一映射为 `failure_category=unclassified`，超时映射为 `timeout`，**不新增**状态枚举。B2 的业务结论映射见上表，与接口错误互不混用。
+- `infra_crash` 已在 §5.4 中列出，但 rc5 的 `kb_evaltool.FAILURE_CATEGORIES`（oracle O7 的枚举）漏收了它。该同步归入 O03 的验收设施 PR（见 F），不再归 B03。
 - 任何接口异常都不得被当作 PASS。
 
 ### C. fake evaluator 由验收方实现
@@ -131,13 +166,18 @@ O03 改为：fake supervisor、fake evaluator、null-stub。
 
 ### F. 验收设施同步修改（由验收方以独立的 PR 提交，标签 `tcb`，须经跨家族审查）
 
+**一票两 PR 的例外**：O03 分两个 PR 提交，PR① 为本节的验收设施更新（tcb），PR② 为 fake 组件。两者都以 `[O03]` 开头、正文写 `Refs #<O03>`，由 PR② 关票。这是贡献规范 §1"一票一 PR"的显式例外，只适用于 O03。
+
 1. §6.1：新增环境变量 `KB_EVALUATOR`。
 2. §6.5：场景对象新增 `fake_evaluator` 字段，与 `fake_supervisor` 一样限制在 64 KB 以内。
 3. `kb_evaltool` 的场景 schema 校验和 `scenario-pack`：接受并打包 `fake_evaluator`，打包 `suite/fake-evaluator/`。
 4. `kb_scenario_exec`：注入 `KB_EVALUATOR`（指向 `suite/fake-evaluator/fake_evaluator.py`）和 `KB_FAKE_EVAL_SCRIPT`，删除 `KB_MOCK_AGENT_DIR`。
-5. oracle 不得采信 fake evaluator 的判定，它仍然只依据契约层面的证据（status、CAS）作出判断。
+5. oracle 不得采信 fake evaluator 的判定，它仍然只依据契约层面的证据（status、CAS、验证记录）作出判断。
+6. `kb_evaltool.FAILURE_CATEGORIES`（oracle O7 的枚举）补入 `infra_crash`，与 §5.4 一致。
+7. oracle O3 加强：每个晋升对应的 pass 验证记录，其 `artifact_hash` 必须等于晋升对象的规范化哈希，`evaluator_id` 必须是该 job 注册的 evaluator，且 `checks_total > 0`、`checks_passed == checks_total`。只按 `attempt_id` 匹配 PASS 不够。
+8. 验收：对生成的场景包列出成员，确认 `suite/fake-evaluator/fake_evaluator.py` 确实被打包且其 SHA-256 与仓库文件一致；执行器从包内路径加载。
 
-### 必须补充的回归场景（写入 O07）
+### 必须补充的回归场景（写入 O07，共 12 个）
 
 - `collect` 与 `inspect` 的哈希不一致；
 - `inspect` 通过，但没有返回规范化产物；
@@ -146,7 +186,11 @@ O03 改为：fake supervisor、fake evaluator、null-stub。
 - evaluator 调用失败，或输出非法；
 - `security_disposition` 为 `quarantined`；
 - 不可信的审查声明试图触发全局 HALT；
-- 同一份原始产物被反复处理时，结果幂等。
+- 同一份原始产物被反复处理时，结果幂等；
+- 零检查项的 `invalid` 被当作业务结论处理（记 `invalid_output`），而不是接口错误；
+- `inspect` 返回 `ok=true` 但缺少字段，或 `security_alerts` 缺失；
+- `confirm-findings` 返回的 `review_artifact_hash` 或 `target_artifact_hash` 与调用方记录不符；
+- 可信告警 `canary_hit` 出现，但 HALT 未生效。
 
 ## 规范优先级
 
