@@ -1,0 +1,7 @@
+{"schema_version":"0.1","scenario_id":"A01-normal-path","spec_refs":["§5.1","§9.2"],
+ "fake_supervisor":{"default":"exit_ok"},
+ "files":{"m1.json":{"schema_version":"0.1","request_key":"request-000001","mode":"engineering","roles":{"builder":"codex","reviewer":"claude"}}},
+ "steps":[{"op":"init","expect_exit":0},{"op":"submit","manifest":"m1.json","expect_exit":0},{"op":"run","expect_exit":0}],
+ "expect":[{"after_step":2,"path":"jobs.0.status","equals":"promoted"},{"after_step":2,"path":"jobs.0.promotions.length","equals":1},
+           {"after_step":1,"path":"jobs.length","equals":1}],
+ "oracle":true}

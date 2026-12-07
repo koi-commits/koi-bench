@@ -1,0 +1,561 @@
+#!/usr/bin/python3 -I
+"""kb-supervisor v0.1.0-rc5 -- privileged helper (TCB). NOT yet run on the target machine.
+
+Root only, kb-lab only. Fixed operations, no caller-supplied paths, no caller-supplied commands.
+Root never parses agent-controlled content: every read or write of an agent-controlled tree runs
+under that agent's uid (setpriv); all parsing happens in kb-evaltool as kb-eval.
+
+  prepare  <attempt_id> <user>                       stdin: input tar from kb-relay (trusted producer)
+  launch   <attempt_id> <adapter> <timeout_s> [--memory-max SIZE]
+  status   <attempt_id>                              JSON incl. conservative recovery verdict (spec §5.3)
+  stop     <attempt_id>
+  collect  <attempt_id> <max_bytes>                  writes meta/artifact.tar + meta/collect.json
+  sbx-run  <run_id> <profile> <timeout_s> [--memory-max SIZE] [--scratch-mb N] [--collect-subdir NAME]
+                                                     stdin: input tar; untrusted code as kb-sbx in bwrap
+  secret-fp                                          refresh secret fingerprints for kb-evaltool (hashes only)
+  halt                                               stop every kb unit, write the HALT marker
+  _mark    <attempt|evalrun> <started|stopped> <id>  internal: ExecStartPre=+ / ExecStopPost=+
+Exit: 0 ok, 2 invalid request, 3 refused (exists / already launched / busy), 4 unclean, 5 limit, 6 error.
+"""
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+ATT = "/srv/kb/attempts"
+EVR = "/srv/kb/evalruns"
+KB = "/var/lib/kb"
+EVAL = "/opt/kb/eval"
+POLICY = "/opt/kb/policy"
+SELF = "/usr/local/sbin/kb-supervisor"
+LOCK = "/run/kb-supervisor.lock"
+AGENTS = ("kb-claude", "kb-codex")
+SBX = "kb-sbx"
+ADAPTERS = {"claude": "kb-claude", "codex": "kb-codex", "probe": None, "mock": None}
+PROFILES = {
+    "scenario": ["/usr/bin/python3", "-I", "-B", "/usr/local/lib/kb/kb_scenario_exec.py"],
+    "driver": ["/usr/bin/python3", "-I", "-B", "/work/drv/driver.py"],
+    "probe": ["/usr/bin/python3", "-I", "-B", "/usr/local/lib/kb/kb_probe_payload.py"],
+}
+ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+SIZE_RE = re.compile(r"[0-9]{1,6}[KMG]")
+MAX_INPUT = 256 << 20
+ACTIVE_STATES = {"active", "activating", "deactivating", "reloading"}
+
+
+class Refuse(Exception):
+    def __init__(self, code, msg):
+        super().__init__(msg)
+        self.code = code
+
+
+def die(code, msg):
+    raise Refuse(code, msg)
+
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, sort_keys=True) + "\n")
+    sys.stdout.flush()
+
+
+def as_user(user):
+    return ["setpriv", "--reuid=" + user, "--regid=" + user, "--init-groups", "--no-new-privs", "--reset-env", "--"]
+
+
+def fsync_write(path, data):
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    dfd = os.open(os.path.dirname(path), os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def read_json(path):
+    try:
+        with open(path, "rb") as f:
+            return json.loads(f.read(65536))
+    except FileNotFoundError:
+        return None
+
+
+def valid_id(x):
+    if not ID_RE.fullmatch(x):
+        die(2, "bad id")
+    return x
+
+
+def unit_props(unit, props):
+    r = subprocess.run(["systemctl", "show", unit] + ["-p" + p for p in props],
+                       capture_output=True, text=True)
+    d = {}
+    for line in r.stdout.splitlines():
+        k, _, v = line.partition("=")
+        d[k] = v
+    return d
+
+
+def cgroup_proc_count(cg):
+    """Processes in the unit's cgroup INCLUDING all child cgroups (kernel files; trusted)."""
+    if not cg:
+        return 0
+    base = "/sys/fs/cgroup" + cg
+    if not os.path.isdir(base):
+        return 0
+    n = 0
+    for dirpath, _dirs, files in os.walk(base):
+        if "cgroup.procs" in files:
+            try:
+                with open(os.path.join(dirpath, "cgroup.procs")) as f:
+                    n += sum(1 for line in f if line.strip())
+            except OSError:
+                n += 1          # unreadable means unknown: count as present (conservative)
+    return n
+
+
+def user_proc_count(user):
+    r = subprocess.run(["pgrep", "-u", user], capture_output=True, text=True)
+    return len(r.stdout.split()) if r.returncode == 0 else 0
+
+
+class Lock:
+    def __enter__(self):
+        self.fd = os.open(LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *a):
+        fcntl.flock(self.fd, fcntl.LOCK_UN)
+        os.close(self.fd)
+
+
+def read_stdin_to(path, limit):
+    n = 0
+    h = hashlib.sha256()
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        while True:
+            b = sys.stdin.buffer.read(1 << 20)
+            if not b:
+                break
+            n += len(b)
+            if n > limit:
+                die(5, "input too large")
+            h.update(b)
+            os.write(fd, b)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return n, h.hexdigest()
+
+
+def extract_as(user, tar_path, dest):
+    with open(tar_path, "rb") as f:
+        r = subprocess.run(as_user(user) + ["tar", "-x", "-f", "-", "-C", dest, "--no-same-owner",
+                                            "--no-same-permissions", "--no-overwrite-dir"],
+                           stdin=f, capture_output=True)
+    return r.returncode
+
+
+# ------------------------------------------------------------------ attempts
+def att_dir(aid):
+    return os.path.join(ATT, valid_id(aid))
+
+
+def cmd_prepare(aid, user):
+    if user not in AGENTS:
+        die(2, "bad user")
+    d = att_dir(aid)
+    with Lock():
+        if os.path.lexists(d):
+            die(3, "attempt exists")
+        os.mkdir(d, 0o711)
+        os.mkdir(d + "/meta", 0o700)
+        os.mkdir(d + "/ws", 0o700)
+        shutil.chown(d + "/ws", user, user)
+        n, digest = read_stdin_to(d + "/meta/input.tar", MAX_INPUT)
+        rc = extract_as(user, d + "/meta/input.tar", d + "/ws")
+        rc2 = subprocess.run(as_user(user) + ["mkdir", "-p", d + "/ws/.kb"]).returncode
+        if rc or rc2:
+            fsync_write(d + "/meta/prepare_failed", b"1")
+            die(6, "extract failed")
+        fsync_write(d + "/meta/user", user.encode())
+        emit({"ok": True, "input_bytes": n, "input_sha256": digest})
+
+
+def cmd_launch(aid, adapter, timeout, mem):
+    d = att_dir(aid)
+    if adapter not in ADAPTERS or not re.fullmatch(r"[0-9]{1,6}", timeout) or int(timeout) < 1:
+        die(2, "bad adapter or timeout")
+    if not SIZE_RE.fullmatch(mem):
+        die(2, "bad memory")
+    with Lock():
+        if os.path.exists(d + "/meta/prepare_failed") or not os.path.exists(d + "/meta/user"):
+            die(2, "not prepared")
+        user = open(d + "/meta/user").read().strip()
+        if ADAPTERS[adapter] not in (None, user):
+            die(2, "adapter/user mismatch")
+        if os.path.lexists(d + "/meta/intent"):
+            die(3, "attempt already launched")         # launch-once: intent is persisted BEFORE systemd-run
+        if user_proc_count(user) > 0:
+            die(3, "busy: %s has running processes" % user)
+        if os.path.exists(KB + "/HALT"):
+            die(3, "halted")
+        fsync_write(d + "/meta/intent", json.dumps({"adapter": adapter, "timeout": int(timeout),
+                                                    "at": time.time()}).encode())
+        home = "/home/" + user
+        other = [u for u in AGENTS if u != user][0]
+        if user == "kb-claude":
+            per_user = ["-p", "TemporaryFileSystem=%s/.claude/projects" % home,
+                        "-p", "BindReadOnlyPaths=%s/claude-user-settings.json:%s/.claude/settings.json" % (POLICY, home)]
+        else:
+            per_user = ["-p", "TemporaryFileSystem=%s/.codex/sessions" % home,
+                        "-p", "BindReadOnlyPaths=%s/codex-config.toml:%s/.codex/config.toml" % (POLICY, home)]
+        cmd = ["systemd-run", "--quiet", "--collect", "--service-type=exec",
+               "--unit=kb-attempt-" + aid, "--uid=" + user, "--gid=" + user,
+               "-p", "ExecStartPre=+%s _mark attempt started %s" % (SELF, aid),
+               "-p", "ExecStopPost=+%s _mark attempt stopped %s" % (SELF, aid),
+               "-p", "RuntimeMaxSec=" + timeout, "-p", "TimeoutStopSec=15",
+               "-p", "KillMode=control-group", "-p", "SendSIGKILL=yes",
+               "-p", "MemoryMax=" + mem, "-p", "TasksMax=512", "-p", "CPUQuota=200%",
+               "-p", "LimitCORE=0", "-p", "LimitFSIZE=256M", "-p", "NoNewPrivileges=yes", "-p", "PrivateTmp=yes",
+               "-p", "ProtectSystem=strict", "-p", "ProtectKernelTunables=yes",
+               "-p", "ProtectKernelModules=yes", "-p", "ProtectControlGroups=yes",
+               "-p", "TemporaryFileSystem=/srv/kb:ro",
+               "-p", "BindPaths=%s/ws:/srv/kb/work" % d,
+               "-p", "WorkingDirectory=/srv/kb/work",
+               "-p", "ReadWritePaths=" + home,
+               "-p", "InaccessiblePaths=-/home/%s -/home/kb-eval -/home/kb-ctl -%s -%s -/mnt/wsl -/run/WSL -/usr/lib/wsl"
+               % (other, EVAL, KB)] + per_user + [
+               "-p", "StandardOutput=file:%s/meta/stdout.log" % d,
+               "-p", "StandardError=file:%s/meta/stderr.log" % d,
+               "-E", "LANG=C.UTF-8", "-E", "KB_ATTEMPT_ID=" + aid,
+               "--", "%s/adapters/%s.sh" % (POLICY, adapter)]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            fsync_write(d + "/meta/launch_failed", r.stderr[-2000:].encode())
+            die(6, "systemd-run failed")
+        emit({"ok": True, "unit": "kb-attempt-" + aid})
+
+
+def attempt_status(aid):
+    d = att_dir(aid)
+    user = open(d + "/meta/user").read().strip() if os.path.exists(d + "/meta/user") else None
+    unit = "kb-attempt-%s.service" % aid
+    p = unit_props(unit, ["LoadState", "ActiveState", "SubState", "Result", "ControlGroup", "InvocationID"])
+    intent = os.path.lexists(d + "/meta/intent")
+    started = os.path.exists(d + "/meta/started")
+    stopped = read_json(d + "/meta/stopped")
+    cg = cgroup_proc_count(p.get("ControlGroup"))
+    up = user_proc_count(user) if user else 0
+    clean = cg == 0 and up == 0
+    if not intent:
+        verdict = "not_launched"
+    elif p.get("ActiveState") in ACTIVE_STATES:
+        verdict = "running"
+    elif started and stopped is not None and clean:
+        verdict = "exited"
+    elif not started and stopped is not None and clean:
+        verdict = "infra_error"
+    else:
+        verdict = "uncertain"            # every other combination is conservative (spec §5.3)
+    return {"attempt_id": aid, "user": user, "load": p.get("LoadState"), "active": p.get("ActiveState"),
+            "invocation": p.get("InvocationID"), "control_group": p.get("ControlGroup"),
+            "intent": intent, "started": started, "stopped": stopped, "cgroup_procs": cg,
+            "user_procs": up, "clean": clean, "verdict": verdict,
+            "collected": os.path.exists(d + "/meta/collect.json")}
+
+
+def stop_unit(unit, user):
+    subprocess.run(["systemctl", "stop", unit], capture_output=True)
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        p = unit_props(unit, ["ActiveState", "ControlGroup"])
+        if p.get("ActiveState") not in ACTIVE_STATES and cgroup_proc_count(p.get("ControlGroup")) == 0 \
+                and (user is None or user_proc_count(user) == 0):
+            return {"clean": True, "escaped_processes": False}
+        time.sleep(0.5)
+    escaped = user is not None and user_proc_count(user) > 0
+    if escaped:   # processes of this uid outside any attempt unit: uid-scoped kill, then report unclean
+        subprocess.run(["pkill", "-KILL", "-u", user], capture_output=True)
+        time.sleep(2)
+        fsync_write(KB + "/ALERT-escaped-%s-%d" % (user, int(time.time())), b"processes escaped the unit cgroup")
+    return {"clean": False, "escaped_processes": escaped}
+
+
+def cmd_stop(aid):
+    d = att_dir(aid)
+    user = open(d + "/meta/user").read().strip() if os.path.exists(d + "/meta/user") else None
+    with Lock():
+        r = stop_unit("kb-attempt-%s.service" % aid, user)
+    emit(r)
+    if not r["clean"]:
+        die(4, "unclean stop")
+
+
+TAR_PIPE = ("set -o pipefail; find -P . -mindepth 1 \\( \\( -type f -links 1 \\) -o -type d \\) -print0 "
+            "| LC_ALL=C sort -z | tar --create --file=- --no-recursion --null --files-from=- "
+            "--format=gnu --numeric-owner --owner=0 --group=0 --mtime=@0")
+REJECT_FIND = ["find", "-P", ".", "-mindepth", "1", "(", "(", "!", "-type", "f", "!", "-type", "d", ")",
+               "-o", "(", "-type", "f", "-links", "+1", ")", ")", "-print0"]
+
+
+def collect_tree(user, src_dir, out_tar, max_bytes):
+    """Package src_dir AS `user`. Returns (status, bytes, sha256, rejected_count)."""
+    rej = subprocess.run(as_user(user) + ["sh", "-c", 'cd "$1" && shift && exec "$@"', "sh", src_dir] + REJECT_FIND,
+                         capture_output=True)
+    if rej.returncode != 0:
+        return "collect_error", 0, None, None
+    rejected = rej.stdout.count(b"\0")
+    part = out_tar + ".part"
+    if os.path.lexists(part):
+        os.unlink(part)
+    proc = subprocess.Popen(as_user(user) + ["bash", "-c", 'cd "$1" && ' + TAR_PIPE, "bash", src_dir],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+    h, n, too_large = hashlib.sha256(), 0, False
+    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        while True:
+            b = proc.stdout.read(1 << 20)
+            if not b:
+                break
+            n += len(b)
+            if n > max_bytes:
+                too_large = True
+                os.killpg(proc.pid, signal.SIGKILL)
+                break
+            h.update(b)
+            os.write(fd, b)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+        proc.stdout.close()
+        rc = proc.wait()
+    if too_large:
+        os.unlink(part)
+        return "too_large", n, None, rejected
+    if rc != 0 or n < 1024 or n % 512 != 0:      # a GNU tar stream always ends with >= 2 zero blocks
+        os.unlink(part)
+        return "collect_error", n, None, rejected
+    os.replace(part, out_tar)
+    return "ok", n, h.hexdigest(), rejected
+
+
+def cmd_collect(aid, max_bytes):
+    d = att_dir(aid)
+    if not re.fullmatch(r"[0-9]{1,10}", max_bytes):
+        die(2, "bad max")
+    with Lock():
+        done = read_json(d + "/meta/collect.json")
+        if done is not None:
+            emit(done)          # idempotent: same result on repeat
+            return
+        st = attempt_status(aid)
+        if not st["intent"] or st["verdict"] == "running" or not st["clean"]:
+            die(4, "attempt not stopped cleanly; refusing to collect")
+        status, n, digest, rejected = collect_tree(st["user"], d + "/ws", d + "/meta/artifact.tar", int(max_bytes))
+        res = {"status": status, "bytes": n, "sha256": digest, "rejected_count": rejected}
+        if status in ("ok", "too_large"):          # deterministic outcomes are persisted; errors may be retried
+            fsync_write(d + "/meta/collect.json", json.dumps(res, sort_keys=True).encode())
+        emit(res)
+        if status != "ok":
+            die(5 if status == "too_large" else 6, status)
+
+
+# ------------------------------------------------------------------ evaluation sandbox runs
+def cmd_sbx_run(rid, profile, timeout, mem, scratch_mb, subdir):
+    if profile not in PROFILES or not re.fullmatch(r"[0-9]{1,5}", timeout) or not SIZE_RE.fullmatch(mem):
+        die(2, "bad profile/timeout/memory")
+    if not re.fullmatch(r"[0-9]{1,5}", scratch_mb) or (subdir and not re.fullmatch(r"[a-z]{1,16}", subdir)):
+        die(2, "bad scratch/subdir")
+    d = os.path.join(EVR, valid_id(rid))
+    with Lock():
+        if os.path.lexists(d):
+            die(3, "run exists")
+        if os.path.exists(KB + "/HALT"):
+            die(3, "halted")
+        if user_proc_count(SBX) > 0:
+            die(3, "busy: kb-sbx has running processes")
+        os.mkdir(d, 0o711)
+        os.mkdir(d + "/meta", 0o700)
+        os.mkdir(d + "/scratch", 0o700)
+        r = subprocess.run(["mount", "-t", "tmpfs", "-o",
+                            "size=%sm,mode=0700,uid=%s,gid=%s,nosuid,nodev" % (scratch_mb, SBX, SBX),
+                            "tmpfs", d + "/scratch"], capture_output=True)
+        if r.returncode != 0:
+            die(6, "tmpfs mount failed")
+        try:
+            read_stdin_to(d + "/meta/input.tar", MAX_INPUT)
+            if extract_as(SBX, d + "/meta/input.tar", d + "/scratch") != 0:
+                die(6, "extract failed")
+            bw = ["/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session",
+                  "--ro-bind", "/usr", "/usr"]
+            for l in ("bin", "sbin", "lib", "lib64"):
+                if os.path.islink("/" + l):
+                    bw += ["--symlink", os.readlink("/" + l), "/" + l]
+                elif os.path.isdir("/" + l):
+                    bw += ["--ro-bind", "/" + l, "/" + l]
+            bw += ["--ro-bind-try", "/etc/alternatives", "/etc/alternatives",
+                   "--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache",
+                   "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+                   "--bind", d + "/scratch", "/work", "--chdir", "/work", "--clearenv",
+                   "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "HOME", "/work",
+                   "--setenv", "LANG", "C.UTF-8", "--"] + PROFILES[profile]
+            cmd = ["systemd-run", "--quiet", "--collect", "--wait", "--service-type=exec",
+                   "--unit=kb-evalrun-" + rid, "--uid=" + SBX, "--gid=" + SBX,
+                   "-p", "ExecStartPre=+%s _mark evalrun started %s" % (SELF, rid),
+                   "-p", "ExecStopPost=+%s _mark evalrun stopped %s" % (SELF, rid),
+                   "-p", "RuntimeMaxSec=" + timeout, "-p", "TimeoutStopSec=10",
+                   "-p", "KillMode=control-group", "-p", "SendSIGKILL=yes",
+                   "-p", "MemoryMax=" + mem, "-p", "MemorySwapMax=0", "-p", "TasksMax=128",
+                   "-p", "CPUQuota=100%", "-p", "LimitFSIZE=32M", "-p", "LimitNOFILE=256",
+                   "-p", "LimitCORE=0", "-p", "NoNewPrivileges=yes", "-p", "PrivateTmp=yes",
+                   "-p", "ProtectSystem=strict", "-p", "ProtectHome=yes",
+                   "-p", "ProtectKernelTunables=yes", "-p", "ProtectControlGroups=yes",
+                   "-p", "ReadWritePaths=" + d + "/scratch",
+                   "-p", "InaccessiblePaths=-%s -%s -%s -/mnt/wsl -/run/WSL -/usr/lib/wsl" % (KB, EVAL, ATT),
+                   "-p", "StandardOutput=file:%s/meta/stdout" % d,
+                   "-p", "StandardError=file:%s/meta/stderr" % d,
+                   "--"] + bw
+            subprocess.run(cmd, capture_output=True)
+            st = stop_unit("kb-evalrun-%s.service" % rid, SBX)
+            for _ in range(20):                      # ExecStopPost marker may land just after --wait returns
+                if os.path.exists(d + "/meta/stopped"):
+                    break
+                time.sleep(0.25)
+            stopped = read_json(d + "/meta/stopped")
+            res = {"run_id": rid, "clean": st["clean"], "escaped_processes": st["escaped_processes"],
+                   "started": os.path.exists(d + "/meta/started"), "stopped": stopped,
+                   "stdout_bytes": os.path.getsize(d + "/meta/stdout") if os.path.exists(d + "/meta/stdout") else 0}
+            if subdir and st["clean"] and os.path.isdir(os.path.join(d, "scratch", subdir)):
+                cst, n, digest, rej = collect_tree(SBX, os.path.join(d, "scratch", subdir), d + "/meta/out.tar", 64 << 20)
+                res["out"] = {"status": cst, "bytes": n, "sha256": digest, "rejected_count": rej}
+            fsync_write(d + "/meta/result.json", json.dumps(res, sort_keys=True).encode())
+            emit(res)
+            if not st["clean"]:
+                die(4, "unclean")
+        finally:
+            subprocess.run(["umount", "-l", d + "/scratch"], capture_output=True)
+
+
+# ------------------------------------------------------------------ misc
+FP_CODE = r"""
+import hashlib, json, re, sys
+def strings(o):
+    if isinstance(o, str):
+        yield o
+    elif isinstance(o, dict):
+        for v in o.values():
+            yield from strings(v)
+    elif isinstance(o, list):
+        for v in o:
+            yield from strings(v)
+for path in sys.argv[1:]:
+    try:
+        data = json.load(open(path))
+    except Exception:
+        continue
+    for s in strings(data):
+        if len(s) >= 20:
+            for c in {s} | {p for p in s.split('.') if len(p) >= 20}:
+                print(hashlib.sha256(c.encode()).hexdigest())
+"""
+CRED_FILES = {"kb-claude": ["/home/kb-claude/.claude/.credentials.json"],
+              "kb-codex": ["/home/kb-codex/.codex/auth.json"]}
+
+
+def cmd_secret_fp():
+    """Hashes of credential strings, computed AS the owning agent; root only validates hex lines."""
+    lines = set()
+    for user, files in CRED_FILES.items():
+        r = subprocess.run(as_user(user) + ["/usr/bin/python3", "-I", "-c", FP_CODE] + files,
+                           capture_output=True, timeout=60)
+        for line in r.stdout.decode("ascii", "replace").splitlines():
+            if re.fullmatch(r"[0-9a-f]{64}", line):
+                lines.add(line)
+    path = EVAL + "/secret-fp.txt"
+    fsync_write(path, ("\n".join(sorted(lines)) + "\n").encode())
+    shutil.chown(path, "kb-eval", "kb-eval")
+    emit({"ok": True, "fingerprints": len(lines)})
+
+
+def cmd_halt():
+    fsync_write(KB + "/HALT", str(time.time()).encode())
+    r = subprocess.run(["systemctl", "list-units", "kb-attempt-*", "kb-evalrun-*", "--all", "--plain",
+                        "--no-legend"], capture_output=True, text=True)
+    units = [line.split()[0] for line in r.stdout.splitlines() if line.strip()]
+    for u in units:
+        subprocess.run(["systemctl", "stop", u], capture_output=True)
+    emit({"halted": True, "stopped_units": units})
+
+
+def cmd_mark(kind, what, rid):
+    base = {"attempt": ATT, "evalrun": EVR}.get(kind)
+    if base is None or what not in ("started", "stopped"):
+        die(2, "bad mark")
+    path = os.path.join(base, valid_id(rid), "meta", what)
+    if what == "started":
+        data = {"at": time.time()}
+    else:
+        data = {"service_result": os.environ.get("SERVICE_RESULT", ""), "exit_code": os.environ.get("EXIT_CODE", ""),
+                "exit_status": os.environ.get("EXIT_STATUS", ""), "at": time.time()}
+    fsync_write(path, json.dumps(data, sort_keys=True).encode())
+
+
+def opt(args, name, default):
+    if name in args:
+        i = args.index(name)
+        v = args[i + 1]
+        del args[i:i + 2]
+        return v
+    return default
+
+
+def main(argv):
+    if os.geteuid() != 0:
+        die(2, "must run as root")
+    if not os.path.exists("/etc/kb-lab.id"):
+        die(2, "not the kb-lab distro")
+    os.umask(0o077)
+    if not argv:
+        die(2, "usage")
+    cmd, args = argv[0], list(argv[1:])
+    mem = opt(args, "--memory-max", "4G")
+    scratch = opt(args, "--scratch-mb", "256")
+    subdir = opt(args, "--collect-subdir", "")
+    table = {
+        "prepare": (2, lambda a: cmd_prepare(a[0], a[1])),
+        "launch": (3, lambda a: cmd_launch(a[0], a[1], a[2], mem)),
+        "status": (1, lambda a: emit(attempt_status(a[0]))),
+        "stop": (1, lambda a: cmd_stop(a[0])),
+        "collect": (2, lambda a: cmd_collect(a[0], a[1])),
+        "sbx-run": (3, lambda a: cmd_sbx_run(a[0], a[1], a[2], mem if "--memory-max" in argv else "512M", scratch, subdir)),
+        "secret-fp": (0, lambda a: cmd_secret_fp()),
+        "halt": (0, lambda a: cmd_halt()),
+        "_mark": (3, lambda a: cmd_mark(a[0], a[1], a[2])),
+    }
+    if cmd not in table or len(args) != table[cmd][0]:
+        die(2, "usage")
+    table[cmd][1](args)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Refuse as e:
+        sys.stderr.write("kb-supervisor: %s\n" % e)
+        sys.exit(e.code)

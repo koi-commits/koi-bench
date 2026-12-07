@@ -1,0 +1,7 @@
+# Trusted computing base and frozen spec: koi approves every change (CONTRIBUTING §5, §8).
+# Replace the handle if the GitHub account differs.
+/g0/                @koi-commits
+/docs/spec/         @koi-commits
+/docs/adr/          @koi-commits
+/tools/             @koi-commits
+/.github/           @koi-commits

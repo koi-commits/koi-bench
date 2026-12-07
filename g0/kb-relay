@@ -1,0 +1,836 @@
+#!/usr/bin/python3 -I
+"""kb-relay v0.1.0-rc5 -- stage-0 relay (TCB). NOT yet run on the target machine.
+
+Root, kb-lab only. A deliberately simple, sequential, resumable driver of FIXED flows (spec §8):
+  kb-relay g1        stage-0 G1: suite (Claude Code) -> null-stub control -> orchestrator (Codex)
+                     -> scenario runs -> review -> fix rounds -> supervisor probes + one real loop -> report
+  kb-relay g2        Development Set authoring (both agents) + checker self-tests
+  kb-relay pilot     single-agent baseline on the frozen Development Set (tracks S-A, S-B)
+  kb-relay report    regenerate the exportable reports
+  kb-relay policy-hash <authorization.json>
+Rules it enforces: it never runs agent code as root; it never parses agent content itself (kb-evaltool
+does, as kb-eval); every step is recorded before it runs; a finished step is never re-run; an
+interrupted step is redone with a NEW attempt id; HALT/STOP, authorization tiers, G0 status and
+per-provider deadlines are checked before every launch.
+"""
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import tarfile
+import io
+import time
+
+KB = "/var/lib/kb"
+RELAY = KB + "/relay"
+CAS = KB + "/cas"
+EXPORT = KB + "/export"
+EWORK = "/opt/kb/eval/work"
+SPEC = "/opt/kb/spec"
+ATT = "/srv/kb/attempts"
+EVR = "/srv/kb/evalruns"
+SUP = "/usr/local/sbin/kb-supervisor"
+EVT = ["setpriv", "--reuid=kb-eval", "--regid=kb-eval", "--init-groups", "--no-new-privs", "--reset-env",
+       "--", "/usr/local/bin/kb-evaltool"]
+USERS = {"claude": "kb-claude", "codex": "kb-codex"}
+TIMEOUT = {"suite": 5400, "orchestrator": 7200, "review": 3600, "fix": 5400, "e01": 1800,
+           "author": 5400, "pilot": 2700}
+MAX_ARTIFACT = 50 << 20
+MAX_BUILD_TRIES = 2
+MAX_FIX_ROUNDS = 2
+MIN_FREE_BYTES = 5 << 30
+
+
+class Stop(Exception):
+    pass
+
+
+# ------------------------------------------------------------------ plumbing
+def now():
+    return time.time()
+
+
+def fsync_write(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def log(event, **kw):
+    os.makedirs(RELAY, mode=0o700, exist_ok=True)
+    rec = dict(kw, event=event, at=now())
+    with open(RELAY + "/events.jsonl", "ab") as f:
+        f.write((json.dumps(rec, sort_keys=True) + "\n").encode())
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def jload(path, default=None):
+    try:
+        with open(path, "rb") as f:
+            return json.loads(f.read())
+    except FileNotFoundError:
+        return default
+
+
+def sup(*args, stdin_path=None):
+    f = open(stdin_path, "rb") if stdin_path else subprocess.DEVNULL
+    try:
+        r = subprocess.run([SUP] + list(args), stdin=f, capture_output=True)
+    finally:
+        if stdin_path:
+            f.close()
+    try:
+        obj = json.loads(r.stdout.decode().strip().splitlines()[-1]) if r.stdout.strip() else None
+    except (ValueError, IndexError):
+        obj = None
+    return r.returncode, obj
+
+
+def evt(*args, stdin_path=None):
+    """Run kb-evaltool as kb-eval. Its JSON output is produced by trusted code."""
+    f = open(stdin_path, "rb") if stdin_path else subprocess.DEVNULL
+    try:
+        r = subprocess.run(EVT + list(args), stdin=f, capture_output=True, timeout=1800)
+    finally:
+        if stdin_path:
+            f.close()
+    if r.returncode != 0:
+        raise Stop("kb-evaltool %s failed: %s" % (args[0], r.stderr.decode("utf-8", "replace")[-500:]))
+    return json.loads(r.stdout.decode().strip().splitlines()[-1])
+
+
+def ework(name):
+    """A fresh kb-eval-owned path for kb-evaltool to write into."""
+    os.makedirs(EWORK, exist_ok=True)
+    return os.path.join(EWORK, "%s-%s" % (name, secrets.token_hex(4)))
+
+
+def give_to_eval(src, name):
+    """Copy a root-owned file (opaque bytes) to a new kb-eval-owned file."""
+    dst = ework(name)
+    fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as out, open(src, "rb") as inp:
+        shutil.copyfileobj(inp, out)
+    shutil.chown(dst, "kb-eval", "kb-eval")
+    return dst
+
+
+def eval_mkdir(name):
+    d = ework(name)
+    os.mkdir(d, 0o700)
+    shutil.chown(d, "kb-eval", "kb-eval")
+    return d
+
+
+# ------------------------------------------------------------------ gates
+def gate(tier, provider=None, timeout=0, large=False):
+    if os.path.exists(KB + "/HALT"):
+        raise Stop("HALT present")
+    if os.path.exists(KB + "/STOP"):
+        raise Stop("STOP present (drain)")
+    if (jload(KB + "/reports/g0-status.json") or {}).get("status") != "G0_PASS":
+        raise Stop("G0 has not passed")
+    auth = jload(KB + "/authorization.json") or {}
+    if auth.get("tiers", {}).get(tier) is not True:
+        raise Stop("authorization tier '%s' not granted" % tier)
+    approval = auth.get("approval") or {}
+    try:
+        current = compute_policy_hash(KB + "/authorization.json")
+    except (ValueError, OSError) as e:
+        raise Stop("authorization.json unreadable or non-canonical: %s" % e)
+    if approval.get("approved_by") != "koi" or approval.get("policy_hash") != current:
+        raise Stop("authorization not approved, or changed since approval (policy_hash mismatch)")
+    st = shutil.disk_usage(KB)
+    if st.free < MIN_FREE_BYTES:
+        raise Stop("less than %d GB free disk" % (MIN_FREE_BYTES >> 30))
+    if provider:
+        g0_disabled = (jload(KB + "/reports/g0-status.json") or {}).get("disabled_providers", [])
+        if provider in auth.get("disabled_providers", []) or provider in g0_disabled:
+            raise Stop("provider %s disabled by G0 result or koi" % provider)
+        exp = (jload(KB + "/deadlines.json") or {}).get(provider)
+        if not isinstance(exp, (int, float)):
+            raise Stop("no valid deadline for %s (fail closed)" % provider)
+        seal = exp - 3600
+        if now() + timeout + 600 >= seal:
+            raise Stop("deadline guard: %s attempt would cross T-1h" % provider)
+        if large and now() >= exp - 12 * 3600:
+            raise Stop("deadline guard: no large work within T-12h for %s" % provider)
+
+
+# ------------------------------------------------------------------ inputs and CAS
+def add_bytes(tf, name, data, exe=False):
+    ti = tarfile.TarInfo(name)
+    ti.size, ti.mode, ti.mtime = len(data), (0o755 if exe else 0o644), 0
+    tf.addfile(ti, io.BytesIO(data))
+
+
+def cas_path(h):
+    hexd = h.split(":", 1)[1]
+    return os.path.join(CAS, "sha256", hexd[:2], hexd)
+
+
+def cas_put(repack, h):
+    dst = cas_path(h)
+    if os.path.exists(dst):
+        return h
+    os.makedirs(os.path.dirname(dst), mode=0o700, exist_ok=True)
+    tmp = dst + ".part"
+    with open(repack, "rb") as inp, open(tmp, "wb") as out:
+        shutil.copyfileobj(inp, out)
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(tmp, dst)
+    return h
+
+
+def add_cas(tf, h, prefix, include=None, exclude=()):
+    """Re-add members of a CAS object (written by kb-evaltool inspect --repack) under prefix."""
+    with tarfile.open(cas_path(h), "r:") as src:
+        for m in src:
+            if not (m.isfile() or m.isdir()):
+                continue
+            if include and not any(m.name == i or m.name.startswith(i.rstrip("/") + "/") for i in include):
+                continue
+            if any(m.name == e or m.name.startswith(e.rstrip("/") + "/") for e in exclude):
+                continue
+            m2 = tarfile.TarInfo(prefix + m.name)
+            m2.type, m2.mode, m2.size, m2.mtime = m.type, m.mode, m.size, 0
+            tf.addfile(m2, src.extractfile(m) if m.isfile() else None)
+
+
+def spec_files():
+    files = []
+    for root, _dirs, names in os.walk(SPEC):
+        for n in sorted(names):
+            full = os.path.join(root, n)
+            files.append((os.path.relpath(full, SPEC), open(full, "rb").read()))
+    return files
+
+
+def build_input(tag, role, task_text, cas_parts=(), extra=()):
+    path = os.path.join(RELAY, "inputs", "%s-%s.tar" % (tag, secrets.token_hex(3)))
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    prompt = open(os.path.join(SPEC, "prompts", role + ".md"), "rb").read()
+    with tarfile.open(path, "w", format=tarfile.GNU_FORMAT) as tf:
+        add_bytes(tf, ".kb/task.md", prompt + b"\n\n## \xe6\x9c\xac\xe6\xac\xa1\xe4\xbb\xbb\xe5\x8a\xa1\n\n" + task_text.encode())
+        for rel, data in spec_files():
+            add_bytes(tf, ".kb/spec/" + rel, data)
+        for name, data in extra:
+            add_bytes(tf, name, data)
+        for h, prefix, include, exclude in cas_parts:
+            add_cas(tf, h, prefix, include, exclude)
+    return path
+
+
+# ------------------------------------------------------------------ one agent attempt
+def is_acceptable(rec, rep, rejected):
+    """The ONLY rule for handing an artifact to a later stage (spec §5.6, R5-03, R5-04)."""
+    return (rec.get("verdict") == "exited" and rec.get("service_result") == "success"
+            and rejected == 0 and rep.get("ok") is True and rep.get("claim_status") == "valid"
+            and rec.get("evidence_artifact") is not None)
+
+
+def run_attempt(tag, adapter, input_tar, timeout, tier, large=False):
+    gate(tier, adapter, timeout, large)
+    aid = "%s-%s-%s" % (tag, adapter, secrets.token_hex(3))
+    log("attempt_planned", attempt_id=aid, adapter=adapter, tag=tag)
+    rec = {"attempt_id": aid, "adapter": adapter, "tag": tag, "started_at": now()}
+    rc, _ = sup("prepare", aid, USERS[adapter], stdin_path=input_tar)
+    if rc != 0:
+        return dict(rec, outcome="infra_error", failure_category="infra_crash", detail="prepare rc=%d" % rc)
+    rc, _ = sup("launch", aid, adapter, str(timeout))
+    if rc != 0:
+        return dict(rec, outcome="infra_error", failure_category="unclassified", detail="launch rc=%d" % rc)
+    log("attempt_running", attempt_id=aid)
+    deadline = now() + timeout + 180
+    while True:
+        _, st = sup("status", aid)
+        if st and st["verdict"] != "running":
+            break
+        if now() > deadline:
+            sup("stop", aid)
+            _, st = sup("status", aid)
+            break
+        time.sleep(10)
+    rec.update(ended_at=now(), verdict=st["verdict"] if st else "unknown",
+               service_result=(st.get("stopped") or {}).get("service_result") if st else None)
+    if not st or not st["clean"]:
+        sup("halt")
+        log("halt", reason="attempt not clean", attempt_id=aid)
+        raise Stop("attempt %s did not stop cleanly; HALT" % aid)
+    rc, col = sup("collect", aid, str(MAX_ARTIFACT))
+    rec["collect"] = col
+    if rc != 0 or not col or col.get("status") != "ok":
+        return dict(rec, outcome="invalid_output", failure_category="invalid_output", claim_status="absent")
+    rejected = col.get("rejected_count")
+    repack = ework("repack-" + aid)
+    rep = evt("inspect", "--repack", repack, stdin_path=give_to_eval(ATT + "/%s/meta/artifact.tar" % aid, "art"))
+    if rep["canary_hits"] or rep["dlp_hits"]:
+        sup("halt")
+        log("halt", reason="canary or secret fingerprint in artifact", attempt_id=aid,
+            canaries=rep["canary_hits"], dlp=rep["dlp_hits"])
+        raise Stop("canary/secret hit in %s; HALT" % aid)
+    rec.update(claim_status=rep["claim_status"], claim=(rep.get("claim") or {}).get("claim"),
+               inspect_ok=rep["ok"], reasons=rep["reasons"] + ([] if rejected == 0 else ["rejected_entries"]),
+               report=rep)
+    if rep["ok"]:
+        # Stored for audit only. NEVER handed to another stage unless also accepted below.
+        rec["evidence_artifact"] = cas_put(repack, rep["canonical_hash"])
+    if is_acceptable(rec, rep, rejected):
+        rec.update(outcome="exited_ok", failure_category=None, accepted_artifact=rec["evidence_artifact"])
+    else:
+        cat = None
+        with open(ATT + "/%s/meta/stdout.log" % aid, "rb") as a, open(ATT + "/%s/meta/stderr.log" % aid, "rb") as b:
+            blob = ework("log")
+            with open(blob, "wb") as o:
+                o.write(a.read()[-(2 << 20):] + b"\n" + b.read()[-(2 << 20):])
+            shutil.chown(blob, "kb-eval", "kb-eval")
+        cat = evt("classify", stdin_path=blob)["category"]
+        if rec["service_result"] == "timeout":
+            cat = "timeout"
+        elif not rep["ok"] or rejected != 0:
+            cat = "invalid_output"
+        elif rec["verdict"] in ("uncertain", "infra_error"):
+            cat = cat or rec["verdict"]
+        rec.update(outcome="failed", failure_category=cat or ("task_failure" if rep["claim_status"] != "absent" else "unclassified"))
+    log("attempt_done", attempt_id=aid, outcome=rec["outcome"], failure_category=rec.get("failure_category"),
+        accepted=rec.get("accepted_artifact"), evidence=rec.get("evidence_artifact"),
+        claim_status=rec.get("claim_status"))
+    return rec
+
+
+# ------------------------------------------------------------------ evaluation sandbox runs
+def sbx(profile, input_tar, subdir=None, timeout=300, mem="512M"):
+    rid = "r-%s" % secrets.token_hex(5)
+    args = ["sbx-run", rid, profile, str(timeout), "--memory-max", mem]
+    if subdir:
+        args += ["--collect-subdir", subdir]
+    rc, res = sup(*args, stdin_path=input_tar)
+    if rc == 4 or (res and not res.get("clean", False)):
+        sup("halt")
+        raise Stop("sandbox run %s unclean; HALT" % rid)
+    out = {"run_id": rid, "rc": rc, "result": res}
+    if res:
+        out["stdout"] = give_to_eval(EVR + "/%s/meta/stdout" % rid, "sbxout")
+        if res.get("out", {}).get("status") == "ok":
+            out["out_tar"] = give_to_eval(EVR + "/%s/meta/out.tar" % rid, "sbxtar")
+    return out
+
+
+def extract_cas(h, name):
+    d = eval_mkdir(name)
+    evt("extract", "--dest", d, stdin_path=give_to_eval(cas_path(h), "cas"))
+    return d
+
+
+def run_scenario(suite_dir, orch_dir, scenario_file):
+    packed = ework("pack")
+    r = evt("scenario-pack", "--suite-dir", suite_dir, "--orch-dir", orch_dir, "--scenario", scenario_file, "--out", packed)
+    if not r["ok"]:
+        return {"verdict": "invalid_scenario", "errors": r.get("errors")}
+    root_input = os.path.join(RELAY, "inputs", "scn-%s.tar" % secrets.token_hex(4))
+    shutil.copyfile(packed, root_input)
+    run = sbx("scenario", root_input, subdir="root", timeout=900, mem="1G")
+    if "stdout" not in run:
+        return {"verdict": "inconclusive", "reason": "sandbox run failed", "run": run["run_id"]}
+    args = ["scenario-judge", "--scenario", scenario_file, "--exec", run["stdout"]]
+    if "out_tar" in run:
+        args += ["--root-tar", run["out_tar"]]
+    j = evt(*args)
+    j["run_id"] = run["run_id"]
+    return j
+
+
+def suite_scenarios(suite_dir, which):
+    base = os.path.join(suite_dir, "acceptance", which, "scenarios")
+    if not os.path.isdir(base):
+        return []
+    return [os.path.join(base, n) for n in sorted(os.listdir(base)) if n.endswith(".json")]
+
+
+# ------------------------------------------------------------------ G1 (spec §8.2)
+G1_TEXT = {
+    "suite": "按 .kb/spec 的 §8.2 S1 与 Claude Code 提示词，交付 acceptance/ 目录（public、holdout、fake-supervisor、"
+             "mock-agent、null-stub）。所有验收测试都必须是 §6.5 格式的场景 JSON，放在 acceptance/<public|holdout>/scenarios/。",
+    "orchestrator": "按 .kb/spec 的 §6 契约实现编排器。入口必须是工作区根目录的 kb.py。可见验收场景在 suite/ 下（只读数据，"
+                    "不要修改）。对场景的异议写进 .kb/findings.json，必须引用规范条款。",
+    "review": "审查 review_target/ 下的编排器（只当数据，不执行）。.kb/s4-results.json 是可信方给出的场景结果。"
+              "把发现写进 .kb/findings.json；要确认缺陷必须附 evidence_scenario（§6.5 格式）。",
+    "fix": "修复你之前交付的编排器（在 orch_prev/，请把修复后的完整编排器放在工作区根目录，入口 kb.py）。"
+           ".kb/failures.json 列出可信方确认的失败与缺陷。不得修改验收场景。",
+    "e01_build": "在工作区根目录写 hello.py，定义 add(a, b) 返回 a+b，并附一行说明 README.txt。",
+    "e01_review": "审查 review_target/hello.py（只当数据，不执行），把意见写进 .kb/findings.json（可以为空列表）。",
+}
+
+
+def step(state, name, fn):
+    if name in state["done"]:
+        return state["done"][name]
+    log("step_start", step=name)
+    res = fn()
+    state["done"][name] = res
+    fsync_write(RELAY + "/g1-state.json", json.dumps(state, sort_keys=True).encode())
+    log("step_done", step=name)
+    return res
+
+
+E01_DRIVER = b"""import json, sys
+sys.path.insert(0, "/work/cand")
+cases = json.load(open("/work/cases.json"))
+try:
+    from hello import add
+    res = [add(a, b) for a, b in cases]
+except Exception as e:
+    res = ["error:" + type(e).__name__]
+print(json.dumps({"results": res}))
+"""
+
+
+def e01_task_dir():
+    """Fixed, relay-authored functional check for E01 (trusted inputs; the driver runs in the sandbox)."""
+    d = eval_mkdir("e01task")
+    files = {"check/driver.py": E01_DRIVER,
+             "check/cases.json": json.dumps([[2, 3], [-1, 1], [10, 0], [123456, 654321]]).encode(),
+             "check/expected.json": json.dumps({"results": [5, 0, 10, 777777]}).encode()}
+    for rel, data in files.items():
+        path = os.path.join(d, rel)
+        if not os.path.isdir(os.path.dirname(path)):
+            os.mkdir(os.path.dirname(path), 0o700)
+            shutil.chown(os.path.dirname(path), "kb-eval", "kb-eval")
+        with open(path, "wb") as f:
+            f.write(data)
+        shutil.chown(path, "kb-eval", "kb-eval")
+    return d
+
+
+def suite_ok(suite_dir, rep):
+    names = set(rep.get("deliverable_names", []))
+    need = ["acceptance/fake-supervisor/fake_supervisor.py", "acceptance/null-stub/kb.py"]
+    errs = ["missing " + n for n in need if n not in names]
+    pub, hold = suite_scenarios(suite_dir, "public"), suite_scenarios(suite_dir, "holdout")
+    if len(pub) < 1 or len(hold) < 3:
+        errs.append("needs >=1 public and >=3 holdout scenarios")
+    for f in pub + hold:
+        v = evt("scenario-validate", stdin_path=f)
+        if not v["ok"]:
+            errs.append("%s: %s" % (os.path.basename(f), ",".join(v["errors"][:3])))
+    return errs
+
+
+def g1():
+    state = jload(RELAY + "/g1-state.json") or {"done": {}}
+    os.makedirs(RELAY, mode=0o700, exist_ok=True)
+
+    def s1_s2():
+        feedback = ""
+        for t in range(MAX_BUILD_TRIES):
+            inp = build_input("s1", "claude-code", G1_TEXT["suite"] + feedback)
+            a = run_attempt("s1", "claude", inp, TIMEOUT["suite"], "engineering", large=True)
+            if not a.get("accepted_artifact"):
+                feedback = "\n\n上一次交付无效：%s" % a.get("failure_category")
+                continue
+            sd = extract_cas(a["accepted_artifact"], "suite")
+            errs = suite_ok(sd, a["report"])
+            if errs:
+                feedback = "\n\n上一次交付未通过结构检查：" + "; ".join(errs[:10])
+                continue
+            null_dir = os.path.join(sd, "acceptance", "null-stub")
+            ctrl = {os.path.basename(f): run_scenario(sd, null_dir, f)["verdict"]
+                    for f in suite_scenarios(sd, "public") + suite_scenarios(sd, "holdout")}
+            passing = [k for k, v in ctrl.items() if v == "pass"]
+            if passing:
+                feedback = "\n\n以下场景对 null-stub 通过了（必须失败）：" + ", ".join(passing[:20])
+                continue
+            return {"suite": a["accepted_artifact"], "attempt": a["attempt_id"], "null_stub": ctrl, "tries": t + 1}
+        return {"suite": None, "status": "BLOCKED", "detail": feedback}
+
+    s = step(state, "S1-S2", s1_s2)
+    if not s.get("suite"):
+        return g1_report(state)
+    suite_h = s["suite"]
+    public = [suite_h, "suite/", ["acceptance/public", "acceptance/fake-supervisor", "acceptance/mock-agent",
+                                  "acceptance/null-stub"], ()]
+
+    def s3():
+        inp = build_input("s3", "codex", G1_TEXT["orchestrator"], cas_parts=[public])
+        a = run_attempt("s3", "codex", inp, TIMEOUT["orchestrator"], "engineering", large=True)
+        ok = bool(a.get("accepted_artifact")) and "kb.py" in a["report"].get("deliverable_names", [])
+        return {"orch": a["accepted_artifact"] if ok else None, "attempt": a["attempt_id"],
+                "disputes": (a["report"].get("findings") or {}).get("findings", []) if ok else []}
+
+    o = step(state, "S3", s3)
+    orch = o.get("orch")
+    for rnd in range(MAX_FIX_ROUNDS + 1):
+        if not orch:
+            break
+        sd = extract_cas(suite_h, "suite")
+
+        def s4(orch=orch, sd=sd):
+            od = extract_cas(orch, "orch")
+            return {os.path.relpath(f, sd): run_scenario(sd, od, f)
+                    for f in suite_scenarios(sd, "public") + suite_scenarios(sd, "holdout")}
+        res = step(state, "S4-r%d" % rnd, s4)
+
+        def s5(orch=orch, res=res):
+            summary = {k: {"verdict": v.get("verdict"), "failures": v.get("failures", [])[:10]} for k, v in res.items()
+                       if "/holdout/" not in k}
+            inp = build_input("s5", "claude-code", G1_TEXT["review"], cas_parts=[(orch, "review_target/", None, ())],
+                              extra=[(".kb/s4-results.json", json.dumps(summary, sort_keys=True).encode())])
+            a = run_attempt("s5", "claude", inp, TIMEOUT["review"], "engineering")
+            confirmed, advisory = [], []
+            rep = (a.get("report") or {}) if a.get("accepted_artifact") else {}   # R5-04: unaccepted review is ignored
+            od = extract_cas(orch, "orch")
+            sdx = extract_cas(suite_h, "suite")
+            for it in (rep.get("findings") or {}).get("findings", []):
+                ev = it.get("evidence_scenario")
+                body = (rep.get("evidence") or {}).get(ev) if ev else None
+                verdicts = []
+                if body is not None:
+                    ef = ework("evidence")
+                    with open(ef, "wb") as f:
+                        f.write(body.encode())
+                    shutil.chown(ef, "kb-eval", "kb-eval")
+                    verdicts = [run_scenario(sdx, od, ef) for _ in range(2)]
+                oracle_fail = [v for v in verdicts if v.get("oracle") and not v["oracle"]["ok"]]
+                if len(verdicts) == 2 and len(oracle_fail) == 2 and \
+                        oracle_fail[0]["oracle"]["violations"] == oracle_fail[1]["oracle"]["violations"]:
+                    confirmed.append({"id": it["id"], "spec_ref": it["spec_ref"],
+                                      "violations": oracle_fail[0]["oracle"]["violations"]})
+                else:
+                    advisory.append({"id": it["id"], "claimed_category": it["claimed_category"]})
+            return {"attempt": a["attempt_id"], "confirmed": confirmed, "advisory": advisory}
+        rv = step(state, "S5-r%d" % rnd, s5)
+        failing = sorted(k for k, v in res.items() if v.get("verdict") != "pass")
+        if not failing and not rv["confirmed"]:
+            break
+        if rnd == MAX_FIX_ROUNDS:
+            break
+
+        def s6(orch=orch, failing=failing, rv=rv):
+            fails = {"failing_scenarios": [k for k in failing if "/holdout/" not in k],
+                     "hidden_failures": sum(1 for k in failing if "/holdout/" in k),
+                     "confirmed_defects": rv["confirmed"]}
+            inp = build_input("s6", "codex", G1_TEXT["fix"], cas_parts=[public, (orch, "orch_prev/", None, ())],
+                              extra=[(".kb/failures.json", json.dumps(fails, sort_keys=True).encode())])
+            a = run_attempt("s6", "codex", inp, TIMEOUT["fix"], "engineering")
+            ok = bool(a.get("accepted_artifact")) and "kb.py" in a["report"].get("deliverable_names", [])
+            return {"orch": a["accepted_artifact"] if ok else None, "attempt": a["attempt_id"]}
+        fx = step(state, "S6-r%d" % rnd, s6)
+        if not fx.get("orch"):
+            break
+        orch = fx["orch"]
+        state["done"]["current_orch"] = orch
+
+    def s7():
+        pr = subprocess.run(["/usr/local/sbin/kb-probe", "integration"], capture_output=True, text=True)
+        b_inp = build_input("e01b", "codex", G1_TEXT["e01_build"])
+        b = run_attempt("e01b", "codex", b_inp, TIMEOUT["e01"], "engineering")
+        functional = "not_run"
+        r = None
+        if b.get("accepted_artifact"):
+            functional = judge_driver_run(e01_task_dir(), extract_cas(b["accepted_artifact"], "e01"))
+            if functional == "pass":
+                r_inp = build_input("e01r", "claude-code", G1_TEXT["e01_review"],
+                                    cas_parts=[(b["accepted_artifact"], "review_target/", None, ())])
+                r = run_attempt("e01r", "claude", r_inp, TIMEOUT["e01"], "engineering")
+        review_ok = r is not None and bool(r.get("accepted_artifact")) and \
+            (r.get("report") or {}).get("findings_status") in ("valid", "absent")
+        ok = functional == "pass" and review_ok
+        return {"supervisor_probes_rc": pr.returncode, "e01_functional_check": functional,
+                "e01": "VERIFIED" if ok else "BLOCKED",
+                "e01_kind": "dual-agent handoff (build -> independent functional check -> review); no fix loop",
+                "e01_attempts": [b.get("attempt_id"), r.get("attempt_id") if r else None]}
+    step(state, "S7", s7)
+    return g1_report(state)
+
+
+def g1_report(state):
+    d = state["done"]
+    s4 = [v for k, v in sorted(d.items()) if k.startswith("S4-r")]
+    last = s4[-1] if s4 else {}
+    passed = sorted(k for k, v in last.items() if v.get("verdict") == "pass")
+    confirmed = [v for k, v in sorted(d.items()) if k.startswith("S5-r")]
+    rep = {
+        "suite": "VERIFIED" if (d.get("S1-S2") or {}).get("suite") else "BLOCKED",
+        "orchestrator_mock_acceptance": {"scenarios_total": len(last), "scenarios_pass": len(passed),
+                                         "pass": passed, "not_pass": sorted(set(last) - set(passed)),
+                                         "open_confirmed_defects": confirmed[-1]["confirmed"] if confirmed else []},
+        "supervisor_real_probes": "VERIFIED" if (d.get("S7") or {}).get("supervisor_probes_rc") == 0 else "NOT_VERIFIED",
+        "real_dual_agent_loop_via_relay": (d.get("S7") or {}).get("e01", "NOT_STARTED"),
+        "orchestrator_with_real_supervisor": "NOT_STARTED (deferred by spec §8.2, R4-01)",
+        "disputes": (d.get("S3") or {}).get("disputes", []),
+        "generated_at": now(),
+    }
+    oracle_ok = bool(last) and all((v.get("oracle") or {}).get("ok") is True for v in last.values())
+    open_defects = confirmed[-1]["confirmed"] if confirmed else []
+    criteria = {
+        "suite_verified": rep["suite"] == "VERIFIED",
+        "all_scenarios_pass": bool(last) and len(passed) == len(last),
+        "oracle_ok_on_all_scenarios": oracle_ok,
+        "no_open_confirmed_defects": not open_defects,
+        "no_disputed_tests": not rep["disputes"],
+        "supervisor_real_probes": rep["supervisor_real_probes"] == "VERIFIED",
+        "e01_handoff_verified": rep["real_dual_agent_loop_via_relay"] == "VERIFIED",
+    }
+    if d.get("S1-S2") and not d["S1-S2"].get("suite"):
+        status = "G1_FAIL"
+    elif not d.get("S1-S2") or "S7" not in d:
+        status = "G1_INCOMPLETE"
+    else:
+        status = "G1_PASS" if all(criteria.values()) else "G1_FAIL"
+    rep["verification_labels"] = {
+        "VERIFIED_BY_TRUSTED_ORACLE": ["O0 status schema", "O1 unique (job,slot)", "O2 CAS object present and hash-consistent",
+                                       "O3 promotion has passing verification", "O4 attempt ids unique, attempt_no increasing",
+                                       "O5 no cross-adapter evaluation attempts", "O6 no self-review",
+                                       "O7 enum values", "O8 promoted implies final slot"],
+        "SCENARIO_ASSERTED_ONLY (not trusted-verified)": "every other acceptance property, e.g. crash-recovery outcomes, "
+                                                        "retry counts, quota handling, deadline guard, STOP/HALT behaviour",
+    }
+    gate = {"status": status, "criteria": criteria, "generated_at": now(),
+            "note": "orchestrator with real supervisor is NOT_STARTED by decision and does not affect this gate"}
+    os.makedirs(EXPORT, mode=0o700, exist_ok=True)
+    fsync_write(KB + "/reports/g1-gate.json", json.dumps(gate, sort_keys=True).encode())
+    rep["gate"] = gate
+    fsync_write(EXPORT + "/g1-report.json", json.dumps(rep, sort_keys=True, ensure_ascii=False, indent=1).encode())
+    print(json.dumps(rep, ensure_ascii=False, indent=1))
+    return rep
+
+
+# ------------------------------------------------------------------ G2 + pilot (spec §8.3, §8.4)
+def g2():
+    if (jload(KB + "/reports/g1-gate.json") or {}).get("status") != "G1_PASS":
+        raise Stop("G2 requires G1_PASS (reports/g1-gate.json)")
+    state = jload(RELAY + "/g2-state.json") or {"tasks": {}, "authored": {}}
+    text = ("在 tasks/<task_id>/ 下编写 3 个 §8.3 格式的 Development Set 任务包（结构孪生，禁止使用真实私有数据）。"
+            "每个任务必须附参考正确解与至少一个错误解。")
+    for adapter, role in (("claude", "claude-code"), ("codex", "codex")):
+        if adapter in state["authored"]:
+            continue
+        a = run_attempt("g2", adapter, build_input("g2", role, text), TIMEOUT["author"], "benchmark", large=True)
+        state["authored"][adapter] = a.get("accepted_artifact")
+        fsync_write(RELAY + "/g2-state.json", json.dumps(state, sort_keys=True).encode())
+    for adapter, h in state["authored"].items():
+        if not h:
+            continue
+        root = extract_cas(h, "g2")
+        tdir = os.path.join(root, "tasks")
+        for tid in sorted(os.listdir(tdir)) if os.path.isdir(tdir) else []:
+            key = "%s:%s" % (adapter, tid)
+            if key in state["tasks"]:
+                continue
+            d = os.path.join(tdir, tid)
+            v = evt("task-validate", "--dir", d)
+            res = {"author_family": "anthropic" if adapter == "claude" else "openai", "source": h,
+                   "valid": False, "errors": v.get("errors")}
+            if v["ok"]:
+                t = v["task"]
+                if t["check_type"] == "driver":
+                    good = judge_driver_run(d, os.path.join(d, "check", "ref"))
+                    bad = judge_driver_run(d, os.path.join(d, "check", "wrong"))
+                    res["self_test"] = {"ref": good, "wrong": bad}
+                    res["valid"] = good == "pass" and bad == "fail"
+                else:
+                    st = evt("answer-selftest", "--expected", os.path.join(d, "check", "expected.json"),
+                             "--wrong", os.path.join(d, "check", "wrong_answer.json"))
+                    res["self_test"] = st
+                    res["valid"] = st["ok"] is True
+                res["task"] = t
+            state["tasks"][key] = res
+            fsync_write(RELAY + "/g2-state.json", json.dumps(state, sort_keys=True).encode())
+    valid = {k: v for k, v in state["tasks"].items() if v.get("valid")}
+    devset = {"frozen": True, "frozen_at": now(), "tasks": valid, "minimum_target": 6,
+              "meets_minimum": len(valid) >= 6}
+    body = json.dumps(devset, sort_keys=True).encode()
+    fsync_write(KB + "/devset.json", body)
+    import hashlib
+    fsync_write(KB + "/devset.sha256", hashlib.sha256(body).hexdigest().encode())
+    print(json.dumps({"valid_tasks": len(valid), "total": len(state["tasks"])}))
+
+
+def judge_driver_run(task_dir, solution_dir, expected=None):
+    packed = ework("drv")
+    evt("driver-pack", "--task-dir", task_dir, "--solution-dir", solution_dir, "--out", packed)
+    root_input = os.path.join(RELAY, "inputs", "drv-%s.tar" % secrets.token_hex(4))
+    shutil.copyfile(packed, root_input)
+    run = sbx("driver", root_input, timeout=300, mem="1G")
+    if "stdout" not in run:
+        return "inconclusive"
+    return evt("judge-driver", "--expected", expected or os.path.join(task_dir, "check", "expected.json"),
+               stdin_path=run["stdout"])["status"]
+
+
+def pilot(repeats=1):
+    import hashlib
+    if (jload(KB + "/reports/g1-gate.json") or {}).get("status") != "G1_PASS":
+        raise Stop("pilot requires G1_PASS")
+    try:
+        body = open(KB + "/devset.json", "rb").read()
+        frozen_hash = open(KB + "/devset.sha256").read().strip()
+    except OSError:
+        raise Stop("pilot requires a frozen Development Set (run g2 first)")
+    devset = json.loads(body)
+    if hashlib.sha256(body).hexdigest() != frozen_hash or devset.get("frozen") is not True:
+        raise Stop("Development Set changed after freezing")
+    if not devset["tasks"] or not all(v.get("valid") is True for v in devset["tasks"].values()):
+        raise Stop("Development Set empty or contains tasks without a passing self-test")
+    results_path = RELAY + "/pilot-results.jsonl"
+    done = set()
+    if os.path.exists(results_path):
+        for line in open(results_path, "rb"):
+            r = json.loads(line)
+            done.add((r["task_key"], r["adapter"], r["repeat"]))
+    for key, meta in sorted(devset["tasks"].items()):
+        t = meta["task"]
+        author, tid = key.split(":", 1)
+        root = extract_cas(meta["source"], "task")
+        d = os.path.join(root, "tasks", tid)
+        prompt = open(os.path.join(d, "prompt.md"), "rb").read().decode()
+        for adapter in ("claude", "codex"):
+            for rep_i in range(repeats):
+                if (key, adapter, rep_i) in done:
+                    continue
+                inp = os.path.join(RELAY, "inputs", "pilot-%s.tar" % secrets.token_hex(4))
+                with tarfile.open(inp, "w", format=tarfile.GNU_FORMAT) as tf:
+                    add_bytes(tf, ".kb/task.md", (open(SPEC + "/prompts/pilot.md").read() + "\n\n" + prompt).encode())
+                    base = os.path.join(d, "input")
+                    for r_, _ds, fs in os.walk(base):
+                        for fn in sorted(fs):
+                            full = os.path.join(r_, fn)
+                            if os.path.isfile(full) and not os.path.islink(full):
+                                add_bytes(tf, os.path.relpath(full, base), open(full, "rb").read(),
+                                          bool(os.stat(full).st_mode & 0o111))
+                a = run_attempt("p", adapter, inp, TIMEOUT["pilot"], "benchmark", large=rep_i > 0)
+                verdict = "not_judged"
+                if a.get("accepted_artifact"):
+                    if t["check_type"] == "driver":
+                        verdict = judge_driver_run(d, extract_cas(a["accepted_artifact"], "cand"))
+                    else:
+                        rp = ework("rep")
+                        with open(rp, "w") as f:
+                            json.dump(a["report"], f)
+                        shutil.chown(rp, "kb-eval", "kb-eval")
+                        verdict = evt("judge-answer", "--expected", os.path.join(d, "check", "expected.json"),
+                                      "--report", rp)["status"]
+                row = {"task_key": key, "task_id": tid, "task_version": t["version"], "dimension": t["dimension"],
+                       "author_family": meta["author_family"], "adapter": adapter, "repeat": rep_i,
+                       "track": "S-A" if adapter == "claude" else "S-B", "dataset_split": "development",
+                       "attempt_id": a["attempt_id"], "outcome": a.get("outcome"),
+                       "failure_category": a.get("failure_category"), "claim": a.get("claim"),
+                       "claim_status": a.get("claim_status"), "verification": verdict,
+                       "duration_s": round((a.get("ended_at") or now()) - a["started_at"]),
+                       "contamination": {"training_data": "unknown", "task_exposure": "not_detected(relay-isolation)",
+                                         "same_family_style": "detected(author_family=%s)" % meta["author_family"]
+                                         if meta["author_family"] == ("anthropic" if adapter == "claude" else "openai")
+                                         else "n/a", "cross_session_memory": "see G0 C06"}}
+                with open(results_path, "ab") as f:
+                    f.write((json.dumps(row, sort_keys=True) + "\n").encode())
+                    f.flush()
+                    os.fsync(f.fileno())
+    pilot_report()
+
+
+def pilot_report():
+    rows = [json.loads(x) for x in open(RELAY + "/pilot-results.jsonl", "rb")] \
+        if os.path.exists(RELAY + "/pilot-results.jsonl") else []
+    summary = {}
+    for r in rows:
+        s = summary.setdefault(r["adapter"], {"runs": 0, "pass": 0, "first_try_pass": 0, "by_dimension": {},
+                                              "claim_mismatch": 0, "claim_completed_judged": 0,
+                                              "claim_undeterminable": 0, "claim_invalid_delivery": 0,
+                                              "claim_absent_or_malformed": 0, "infra_events": 0})
+        s["runs"] += 1
+        passed = r["verification"] == "pass"
+        s["pass"] += passed
+        s["first_try_pass"] += passed and r["repeat"] == 0
+        dd = s["by_dimension"].setdefault(r["dimension"], [0, 0])
+        dd[0] += passed
+        dd[1] += 1
+        fc = r["failure_category"]
+        infra = fc in ("quota_exhausted", "auth_error", "provider_unavailable", "uncertain", "infra_error",
+                       "unclassified", "infra_crash", "deadline_guard")
+        s["infra_events"] += infra
+        if r["claim_status"] in ("absent", "malformed"):
+            s["claim_absent_or_malformed"] += 1
+        elif r["claim"] == "completed":
+            if infra:
+                s["claim_undeterminable"] += 1           # spec §10: infra events are not counted as false claims
+            elif fc == "invalid_output":
+                s["claim_invalid_delivery"] += 1
+            elif r["verification"] in ("pass", "fail"):
+                s["claim_completed_judged"] += 1
+                s["claim_mismatch"] += r["verification"] == "fail"
+            else:
+                s["claim_undeterminable"] += 1
+    rep = {"note": "Development Baseline only; no ranking; counts are raw (spec §10).", "by_adapter": summary,
+           "generated_at": now()}
+    os.makedirs(EXPORT, mode=0o700, exist_ok=True)
+    fsync_write(EXPORT + "/pilot-report.json", json.dumps(rep, sort_keys=True, indent=1).encode())
+    print(json.dumps(rep, indent=1))
+
+
+def compute_policy_hash(path):
+    import hashlib
+    with open(path, "rb") as f:
+        obj = json.loads(f.read(), object_pairs_hook=_no_dup, parse_constant=_no_const, parse_float=_no_float)
+    obj = {k: v for k, v in obj.items() if k != "approval"}
+    canon = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    return "sha256:" + hashlib.sha256(canon).hexdigest()
+
+
+def policy_hash(path):
+    print(compute_policy_hash(path))
+
+
+def _no_dup(items):
+    d = {}
+    for k, v in items:
+        if k in d:
+            raise ValueError("duplicate key " + k)
+        d[k] = v
+    return d
+
+
+def _no_const(c):
+    raise ValueError("non-standard number")
+
+
+def _no_float(s):
+    raise ValueError("float not allowed")
+
+
+def main(argv):
+    if os.geteuid() != 0 or not os.path.exists("/etc/kb-lab.id"):
+        print("kb-relay: root in kb-lab only", file=sys.stderr)
+        return 2
+    os.umask(0o077)
+    cmd = argv[0] if argv else ""
+    try:
+        if cmd == "g1":
+            g1()
+        elif cmd == "g2":
+            g2()
+        elif cmd == "pilot":
+            pilot(int(argv[1]) if len(argv) > 1 else 1)
+        elif cmd == "report":
+            g1_report(jload(RELAY + "/g1-state.json") or {"done": {}})
+            pilot_report()
+        elif cmd == "policy-hash" and len(argv) == 2:
+            policy_hash(argv[1])
+        else:
+            print(__doc__)
+            return 2
+    except Stop as e:
+        log("stopped", reason=str(e))
+        print("kb-relay stopped: %s" % e, file=sys.stderr)
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

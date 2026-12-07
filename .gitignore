@@ -1,0 +1,9 @@
+# never commit credentials, account logs, local reports or configs
+reports/
+**/.credentials.json
+**/auth.json
+*.env
+.env*
+**/__pycache__/
+*.pyc
+/tmp/
