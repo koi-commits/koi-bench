@@ -75,12 +75,12 @@ def linked_body(issue, numbers):
 
 
 def load_state():
-    return json.load(open(STATE)) if os.path.exists(STATE) else {}
+    return json.load(open(STATE, encoding="utf-8")) if os.path.exists(STATE) else {}
 
 
 def save_state(state, apply):
     if apply:
-        with open(STATE, "w") as f:
+        with open(STATE, "w", encoding="utf-8", newline="\n") as f:
             json.dump(state, f, indent=1, sort_keys=True)
 
 
@@ -133,7 +133,7 @@ def main():
     p.add_argument("--overwrite-edited", action="store_true")
     p.add_argument("--apply", action="store_true")
     a = p.parse_args()
-    data = json.load(open(os.path.join(ROOT, "backlog", "issues.json")))
+    data = json.load(open(os.path.join(ROOT, "backlog", "issues.json"), encoding="utf-8"))
     gh = GH(a.repo, a.apply)
     remote = remote_issues(gh) if a.apply else {}
     state = load_state()
@@ -141,6 +141,8 @@ def main():
     try:
         if a.mode == "create":
             if remote or state:
+                if not a.apply:
+                    sys.exit("create refused: local import state exists (dry-run does not read GitHub). Use --mode resume.")
                 sys.exit("create refused: issues or import state already exist (%d remote). Use --mode resume."
                          % len(remote))
             ensure_labels_milestones(gh, data)

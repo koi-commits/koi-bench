@@ -1,5 +1,6 @@
 #!/bin/bash
 # Offline regression suite for koi-bench rc5. Run from the bundle root: bash tests/run_all.sh
+# Linux only (CI is authoritative); Windows-native Python is not supported.
 set -u
 cd "$(dirname "$0")"
 export KB_ALLOW_ROOT_FOR_TESTS=1
