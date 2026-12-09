@@ -1,11 +1,13 @@
 """Offline tests for the benchmark task/record contract (docs/benchmark/contract.md).
 
 Every check name starts with a rule id from the contract's rule-to-test table (T/D/R/X numbers);
-the final check verifies that the table and the tests agree.
+the final check verifies that the table and the tests agree. Every counterexample asserts that the error list is
+non-empty AND that every error starts with the target rule id (starts_with), so a counterexample cannot pass
+because of an unrelated rule.
 Part 1 drives g0/lib/kb_evaltool.py (task-validate, answer-selftest) over tests/fixtures/tasks (Linux only).
 Part 2 exercises benchmark/records.py (pure functions, no execution of task code).
 """
-import copy, hashlib, json, math, os, re, shutil, subprocess, sys, tempfile
+import copy, hashlib, json, math, os, pathlib, re, shutil, subprocess, sys, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "..")
 sys.path.insert(0, ROOT)
@@ -23,6 +25,10 @@ def check(name, cond, detail=""):
     NAMES.append(name)
     print(("PASS " if cond else "FAIL ") + name + ("" if cond else "  " + str(detail)))
     fails += 0 if cond else 1
+
+def starts_with(errs, rule):
+    """Non-empty list of errors, all of which start with '<rule>: '."""
+    return isinstance(errs, list) and errs != [] and all(isinstance(e, str) and e.startswith(rule + ": ") for e in errs)
 
 def evt(*args):
     env = dict(os.environ, KB_ALLOW_ROOT_FOR_TESTS="1")
@@ -49,78 +55,149 @@ def evaltool_tests():
     check("T17 answer-selftest rejects a semantically equal wrong answer (bytes differ)", raw_differ and st["ok"] is False, st)
 
 # ------------------------------------------------------------------ part 2a: task packages (static checks)
+TMP_ROOT = tempfile.mkdtemp()
+_n = [0]
+
+def variant(base, edit, name=None):
+    """Copy a fixture package into a fresh temp dir. The copy keeps the fixture's name (= its task_id) unless
+    `name` is given, so an unmodified copy of a valid package is valid and a variant can only fail on its edit."""
+    _n[0] += 1
+    dst = os.path.join(TMP_ROOT, str(_n[0]), name or base)
+    shutil.copytree(os.path.join(TASKS, base), dst)
+    edit(dst)
+    return dst
+
+def tj(d, **kw):
+    p = os.path.join(d, "task.json")
+    t = json.load(open(p, encoding="utf-8"))
+    for k, v in kw.items():
+        if v is KeyError:
+            del t[k]
+        else:
+            t[k] = v
+    json.dump(t, open(p, "w", encoding="utf-8"))
+
+def rm(d, rel):
+    p = os.path.join(d, rel)
+    shutil.rmtree(p) if os.path.isdir(p) else os.remove(p)
+
+def write(d, rel, text):
+    open(os.path.join(d, rel), "wb").write(text if isinstance(text, bytes) else text.encode("utf-8"))
+
+def read(d, rel):
+    return open(os.path.join(d, rel), "rb").read()
+
 def task_dir_tests():
-    for tid in ("drv-sum-list", "ans-count-vowels"):
+    A, D = "ans-count-vowels", "drv-sum-list"
+    def ok(rid, label, base, edit, name=None):
+        e = R.validate_task_dir(variant(base, edit, name))
+        check("%s %s accepted" % (rid, label), e == [], e)
+    def bad(rid, label, base, edit, name=None):
+        e = R.validate_task_dir(variant(base, edit, name))
+        check("%s %s rejected" % (rid, label), starts_with(e, rid), e)
+    for tid in (A, D):
         e = R.validate_task_dir(os.path.join(TASKS, tid))
         check("T01 valid package accepted: %s" % tid, e == [], e)
-    for tid in ("bad-missing-file", "bad-dimension", "bad-unknown-field", "bad-wrong-equals-expected"):
-        check("T09 fixture rejected by validate_task_dir: %s" % tid, R.validate_task_dir(os.path.join(TASKS, tid)) != [])
-    tmp = tempfile.mkdtemp()
-    def variant(base, name, edit):
-        dst = os.path.join(tmp, name)
-        shutil.copytree(os.path.join(TASKS, base), dst)
-        edit(dst)
-        return dst
-    def tj(d, **kw):
-        p = os.path.join(d, "task.json")
-        t = json.load(open(p, encoding="utf-8"))
-        for k, v in kw.items():
-            if v is KeyError:
-                del t[k]
-            else:
-                t[k] = v
-        json.dump(t, open(p, "w", encoding="utf-8"))
-    def rm(d, rel):
-        p = os.path.join(d, rel)
-        shutil.rmtree(p) if os.path.isdir(p) else os.remove(p)
-    def write(d, rel, text):
-        open(os.path.join(d, rel), "w", encoding="utf-8").write(text)
-    def bad(rid, label, base, edit, name=None):
-        d = variant(base, name or ("v-" + rid + "-" + label.replace(" ", "-")), edit)
-        check("%s %s rejected" % (rid, label), R.validate_task_dir(d) != [], R.validate_task_dir(d))
-    A, D = "ans-count-vowels", "drv-sum-list"
+        ok("T01", "unmodified copy of %s in a same-named temp dir" % tid, tid, lambda d: None)
+    check("T01 pathlib.Path argument accepted", R.validate_task_dir(pathlib.Path(TASKS) / A) == [])
+    for tid, rid in (("bad-missing-file", "T11"), ("bad-dimension", "T06"), ("bad-unknown-field", "T01"),
+                     ("bad-wrong-equals-expected", "T14")):
+        e = R.validate_task_dir(os.path.join(TASKS, tid))
+        check("%s fixture %s rejected by validate_task_dir" % (rid, tid), starts_with(e, rid), e)
+    # T00: argument that is not a path
+    for label, v in (("None", None), ("int", 5), ("bytes", b"x"), ("list", ["a"]), ("dict", {}), ("float", 1.5)):
+        try:
+            e = R.validate_task_dir(v)
+        except Exception as ex:  # noqa: BLE001
+            e = "raised %s" % type(ex).__name__
+        check("T00 non-path argument %s rejected without raising" % label, starts_with(e, "T00"), e)
+    # T01 shape of task.json
     bad("T01", "unknown task.json field", A, lambda d: tj(d, extra=1))
     bad("T01", "missing task.json field", A, lambda d: tj(d, title=KeyError))
+    for label, text in (("null", "null"), ("list", "[1]"), ("string", '"x"'), ("number", "5")):
+        bad("T01", "task.json is %s" % label, A, lambda d, t=text: write(d, "task.json", t))
+    bad("T01", "task.json is null (driver package)", D, lambda d: write(d, "task.json", "null"))
     bad("T02", "schema_version 0.2", A, lambda d: tj(d, schema_version="0.2"))
     bad("T02", "schema_version as number", A, lambda d: tj(d, schema_version=0.1))
-    for label, v in (("uppercase", "Ans-Upper"), ("too short", "ab"), ("number", 123), ("list", ["x"]), ("null", None)):
-        bad("T03", "task_id " + label, A, lambda d, v=v: tj(d, task_id=v))
-    bad("T04", "task_id differs from directory name", A, lambda d: None, name="ans-other-dir")
+    ok("T02", "schema_version the string 0.1", A, lambda d: tj(d, schema_version="0.1"))
+    # T03: the directory is renamed with the task_id (when it is a string), so only the format is wrong
+    for label, v in (("uppercase", "Ans-Upper"), ("too short", "ab"), ("49 characters", "a" * 49), ("number", 123),
+                     ("list", ["x"]), ("null", None)):
+        bad("T03", "task_id " + label, A, lambda d, v=v: tj(d, task_id=v), name=v if isinstance(v, str) else None)
+    for label, v in (("3 characters", "abc"), ("48 characters", "a" * 48)):
+        ok("T03", "task_id " + label, A, lambda d, v=v: tj(d, task_id=v), name=v)
+    bad("T04", "directory name differs from task_id", A, lambda d: None, name="ans-other-dir")
+    bad("T04", "task_id differs from directory name", A, lambda d: tj(d, task_id="other-task"))
     for label, v in (("zero", 0), ("bool", True), ("float", 1.5), ("string", "1")):
         bad("T05", "version " + label, A, lambda d, v=v: tj(d, version=v))
+    ok("T05", "version 2", A, lambda d: tj(d, version=2))
     for label, v in (("unknown", "astrology"), ("list", ["math"]), ("null", None)):
         bad("T06", "dimension " + label, A, lambda d, v=v: tj(d, dimension=v))
+    for dim in R.DIMENSIONS:
+        ok("T06", "dimension " + dim, A, lambda d, dim=dim: tj(d, dimension=dim))
     bad("T07", "check_type other", A, lambda d: tj(d, check_type="manual"))
     bad("T08", "empty title", A, lambda d: tj(d, title=""))
-    bad("T08", "title longer than 200", A, lambda d: tj(d, title="x" * 201))
+    bad("T08", "title of 201 characters", A, lambda d: tj(d, title="x" * 201))
+    ok("T08", "title of 200 characters", A, lambda d: tj(d, title="x" * 200))
+    # T09: required paths
+    bad("T09", "missing task.json", A, lambda d: rm(d, "task.json"))
     bad("T09", "missing prompt.md", A, lambda d: rm(d, "prompt.md"))
     bad("T09", "missing input/", A, lambda d: rm(d, "input"))
-    bad("T09", "missing check/expected.json", A, lambda d: rm(d, "check/expected.json"))
+    bad("T09", "input is a file, not a directory", A, lambda d: (rm(d, "input"), write(d, "input", "x")))
+    bad("T09", "prompt.md is a directory", A, lambda d: (rm(d, "prompt.md"), os.mkdir(os.path.join(d, "prompt.md"))))
+    bad("T09", "missing check/expected.json (answer package)", A, lambda d: rm(d, "check/expected.json"))
+    bad("T09", "missing check/expected.json (driver package)", D, lambda d: rm(d, "check/expected.json"))
+    # T10: driver paths and non-empty directories
     bad("T10", "missing driver.py", D, lambda d: rm(d, "check/driver.py"))
+    bad("T10", "driver.py is a directory", D, lambda d: (rm(d, "check/driver.py"), os.mkdir(os.path.join(d, "check", "driver.py"))))
     bad("T10", "missing cases.json", D, lambda d: rm(d, "check/cases.json"))
     bad("T10", "missing check/ref", D, lambda d: rm(d, "check/ref"))
     bad("T10", "missing check/wrong", D, lambda d: rm(d, "check/wrong"))
-    bad("T10", "empty check/wrong", D, lambda d: (rm(d, "check/wrong/solution.py")))
-    bad("T10", "empty check/ref", D, lambda d: (rm(d, "check/ref/solution.py")))
-    bad("T11", "answer without wrong_answer.json", A, lambda d: rm(d, "check/wrong_answer.json"))
-    for label, text in (("not an object", "[1]"), ("extra key", '{"results":[1],"x":1}'), ("empty list", '{"results":[]}'),
-                        ("results not a list", '{"results":1}'), ("answer key instead", '{"answer":1}')):
+    bad("T10", "empty check/ref", D, lambda d: rm(d, "check/ref/solution.py"))
+    bad("T10", "empty check/wrong", D, lambda d: rm(d, "check/wrong/solution.py"))
+    bad("T10", "check/ref holds only an empty subdirectory", D,
+        lambda d: (rm(d, "check/ref/solution.py"), os.mkdir(os.path.join(d, "check", "ref", "sub"))))
+    ok("T10", "check/ref with a file in a subdirectory", D,
+       lambda d: (os.mkdir(os.path.join(d, "check", "ref", "sub")),
+                  os.replace(os.path.join(d, "check", "ref", "solution.py"), os.path.join(d, "check", "ref", "sub", "solution.py"))))
+    bad("T11", "answer package without wrong_answer.json", A, lambda d: rm(d, "check/wrong_answer.json"))
+    # T12 / T13: top-level shape
+    for label, text in (("not an object", "[1]"), ("null", "null"), ("string", '"x"'), ("extra key", '{"results":[1],"x":1}'),
+                        ("empty list", '{"results":[]}'), ("results not a list", '{"results":1}'),
+                        ("answer key instead", '{"answer":1}'), ("empty object", "{}")):
         bad("T12", "driver expected.json " + label, D, lambda d, t=text: write(d, "check/expected.json", t))
-    for label, text in (("not an object", "5"), ("extra key", '{"answer":3,"x":1}'), ("answer null", '{"answer":null}'),
-                        ("results key instead", '{"results":[3]}')):
+    for label, text in (("not an object", "5"), ("null", "null"), ("list", "[]"), ("extra key", '{"answer":3,"x":1}'),
+                        ("answer null", '{"answer":null}'), ("results key instead", '{"results":[3]}'), ("empty object", "{}")):
         bad("T12", "answer expected.json " + label, A, lambda d, t=text: write(d, "check/expected.json", t))
-    for label, text in (("not an object", '"x"'), ("extra key", '{"answer":4,"x":1}'), ("answer null", '{"answer":null}')):
+    for label, text in (("not an object", '"x"'), ("null", "null"), ("list", "[]"), ("extra key", '{"answer":4,"x":1}'),
+                        ("answer null", '{"answer":null}'), ("empty object", "{}")):
         bad("T13", "wrong_answer.json " + label, A, lambda d, t=text: write(d, "check/wrong_answer.json", t))
+    ok("T12", "driver expected.json with a non-empty results list", D, lambda d: write(d, "check/expected.json", '{"results":[1,2]}'))
+    ok("T13", "wrong_answer.json with a falsy but non-null answer", A, lambda d: write(d, "check/wrong_answer.json", '{"answer":0}'))
     bad("T14", "wrong answer equals expected (different bytes)", A,
         lambda d: write(d, "check/wrong_answer.json", '{ "answer" : { "vowels" : 3 } }'))
     bad("T14", "wrong answer equals expected (key order)", A,
         lambda d: (write(d, "check/expected.json", '{"answer":{"a":1,"b":2}}'), write(d, "check/wrong_answer.json", '{"answer":{"b":2,"a":1}}')))
-    bad("T15", "duplicate key in task.json", A, lambda d: write(d, "task.json", open(os.path.join(d, "task.json"), encoding="utf-8").read()[:-1] + ',"title":"dup"}'))
+    # T15: strict JSON inside the package. Duplicate keys are written as raw bytes (a real duplicate, not trailing garbage).
+    def dup_first_key(d, rel, key, val):
+        raw = read(d, rel)
+        assert raw.lstrip().startswith(b"{")
+        write(d, rel, raw.replace(b"{", b'{"%s":%s,' % (key, val), 1))
+    bad("T15", "duplicate key in task.json", A, lambda d: dup_first_key(d, "task.json", b"title", b'"dup"'))
+    bad("T15", "duplicate key in task.json (driver package)", D, lambda d: dup_first_key(d, "task.json", b"version", b"1"))
+    bad("T15", "duplicate key in expected.json", A, lambda d: write(d, "check/expected.json", b'{"answer":1,"answer":2}'))
+    bad("T15", "duplicate key in wrong_answer.json", A, lambda d: write(d, "check/wrong_answer.json", b'{"answer":1,"answer":2}'))
+    bad("T15", "duplicate key in cases.json", D, lambda d: write(d, "check/cases.json", b'{"a":1,"a":2}'))
     bad("T15", "NaN in expected.json", A, lambda d: write(d, "check/expected.json", '{"answer":NaN}'))
-    bad("T15", "duplicate key in expected.json", A, lambda d: write(d, "check/expected.json", '{"answer":1,"answer":2}'))
+    bad("T15", "Infinity in wrong_answer.json", A, lambda d: write(d, "check/wrong_answer.json", '{"answer":Infinity}'))
+    bad("T15", "exponent overflow 1e999 in expected.json", A, lambda d: write(d, "check/expected.json", '{"answer":1e999}'))
+    bad("T15", "exponent overflow -1e999 in task.json", A, lambda d: write(d, "task.json", '{"version":-1e999}'))
     bad("T15", "invalid JSON in cases.json", D, lambda d: write(d, "check/cases.json", "{nope"))
-    bad("T15", "not UTF-8 in expected.json", A, lambda d: open(os.path.join(d, "check", "expected.json"), "wb").write(b"\xff\xfe"))
-    shutil.rmtree(tmp, ignore_errors=True)
+    bad("T15", "empty task.json", A, lambda d: write(d, "task.json", b""))
+    bad("T15", "not UTF-8 in expected.json", A, lambda d: write(d, "check/expected.json", b"\xff\xfe"))
+    bad("T15", "nesting too deep in expected.json", A, lambda d: write(d, "check/expected.json", b"[" * 100000 + b"]" * 100000))
+    ok("T15", "finite float in cases.json", D, lambda d: write(d, "check/cases.json", '{"a":1.5e300}'))
+    shutil.rmtree(TMP_ROOT, ignore_errors=True)
 
 # ------------------------------------------------------------------ part 2b: run records
 GOOD = {"run_id": "run-0001", "task_key": "claude:drv-sum-list", "task_id": "drv-sum-list", "task_version": 1,
@@ -148,7 +225,7 @@ def cont(**kw):
 
 def rej(rid, label, rec):
     e = R.validate_run_record(rec)
-    check("%s rejects %s" % (rid, label), isinstance(e, list) and e != [], e)
+    check("%s rejects %s" % (rid, label), starts_with(e, rid), e)
 
 def records_tests():
     check("R01 valid claude/S-A record accepted", R.validate_run_record(GOOD) == [], R.validate_run_record(GOOD))
@@ -164,12 +241,19 @@ def records_tests():
         rej("R19", "reference_solution_hash " + label, mutate(reference_solution_hash=v))
     rej("R19", "empty exposure_status", mutate(exposure_status=""))
     rej("R19", "empty evaluator_version", mutate(evaluator_version=""))
+    for k in ("exposure_status", "evaluator_version"):
+        check("R19 %s of 200 characters accepted" % k, R.validate_run_record(mutate(**{k: "x" * 200})) == [])
+        rej("R19", "%s of 201 characters" % k, mutate(**{k: "x" * 201}))
     for label, v in (("empty", ""), ("leading dot", ".x"), ("space", "a b"), ("too long", "a" * 65), ("number", 1), ("list", ["a"])):
         rej("R02", "run_id " + label, mutate(run_id=v))
     check("R03 unique run_ids accepted", R.validate_run_log([GOOD, mutate(run_id="run-0009", repeat=1)]) == [])
-    check("R03 duplicate run_id rejected", R.validate_run_log([GOOD, mutate(repeat=1)]) != [])
-    check("R03 invalid record inside a log rejected", R.validate_run_log([GOOD, mutate(dimension="x")]) != [])
-    check("R03 non-list log rejected", R.validate_run_log({"a": 1}) != [])
+    e = R.validate_run_log([GOOD, mutate(repeat=1)])
+    check("R03 duplicate run_id rejected", starts_with(e, "R03"), e)
+    e = R.validate_run_log([GOOD, mutate(run_id="run-0009", dimension="x")])
+    check("R03 invalid record inside a log rejected (error keeps the record's rule id first)",
+          starts_with(e, "R07") and "record 1" in e[0], e)
+    e = R.validate_run_log({"a": 1})
+    check("R03 non-list log rejected", starts_with(e, "R03"), e)
     rej("R04", "task_key prefix not an adapter", mutate(task_key="gemini:drv-sum-list"))
     rej("R04", "task_key without prefix", mutate(task_key="drv-sum-list"))
     rej("R04", "task_key suffix differs from task_id", mutate(task_key="claude:other-task"))
@@ -233,7 +317,7 @@ def devset_tests():
     def bad(rid, label, mut, sha=NOSHA):
         d = copy.deepcopy(d0); mut(d)
         e = R.validate_devset(d, seal(d) if sha is NOSHA else sha)
-        check("%s rejects %s" % (rid, label), isinstance(e, list) and e != [], e)
+        check("%s rejects %s" % (rid, label), starts_with(e, rid), e)
     first = sorted(d0["tasks"])[0]
     drv = next(k for k, v in sorted(d0["tasks"].items()) if v["task"]["check_type"] == "driver")
     ans = next(k for k, v in sorted(d0["tasks"].items()) if v["task"]["check_type"] == "answer")
@@ -253,8 +337,8 @@ def devset_tests():
     bad("D05", "meets_minimum true while len < minimum", lambda d: d.update(minimum_target=7))
     bad("D05", "meets_minimum not a bool", lambda d: d.update(meets_minimum=1))
     ok("minimum_target above task count with meets_minimum false", "D05", lambda d: d.update(minimum_target=7, meets_minimum=False))
-    bad("D06", "empty tasks", lambda d: d.update(tasks={}))
-    bad("D06", "tasks as list", lambda d: d.update(tasks=[]))
+    bad("D06", "empty tasks", lambda d: d.update(tasks={}, meets_minimum=False))
+    bad("D06", "tasks as list", lambda d: d.update(tasks=[], meets_minimum=False))
     for label, newkey in (("no prefix", "drv-new-task"), ("unknown author", "gemini:drv-new-task"), ("bad task_id", "claude:X"),
                           ("empty", ""), ("upper-case prefix", "Claude:drv-new-task")):
         def mut(d, newkey=newkey):
@@ -292,7 +376,14 @@ def devset_tests():
     for label, v in (("uppercase", "A" * 64), ("short", "ab"), ("empty", ""), ("null", None), ("number", 1), ("0x prefix", "0x" + "a" * 62)):
         bad("D15", "sha256 " + label, lambda d: None, sha=v)
     bad("D16", "content changed after freezing (title)", lambda d: d["tasks"][first]["task"].update(title="changed"), sha=sha0)
-    bad("D16", "task added after freezing", lambda d: d["tasks"].update({"claude:added-task": copy.deepcopy(d["tasks"][first])}), sha=sha0)
+    def add_task(d):
+        # a complete, valid new entry (key, author_family and task_id all consistent): only the hash can reject it
+        entry = copy.deepcopy(d["tasks"][first])
+        entry["task"]["task_id"] = "added-task"
+        d["tasks"][first.split(":")[0] + ":added-task"] = entry
+    dd = copy.deepcopy(d0); add_task(dd)
+    check("D16 the added-task variant is valid under its own hash", R.validate_devset(dd, seal(dd)) == [], R.validate_devset(dd, seal(dd)))
+    bad("D16", "task added after freezing (only the hash rule fires)", add_task, sha=sha0)
     bad("D16", "wrong but well-formed sha256", lambda d: None, sha="0" * 64)
 
 # ------------------------------------------------------------------ part 2d: strict JSON and never-raise fuzzing
@@ -301,12 +392,13 @@ BAD = [[], {}, None, True, False, 1.5, "x", "", -1, [[]], {"a": 1}, float("nan")
 def same(a, b):
     return type(a) is type(b) and (a == b or (isinstance(a, float) and math.isnan(a) and math.isnan(b)))
 
-def fuzz(name, base, validate, paths, skip=None):
-    """Replace one field at a time with wrong-typed values: the validator must return a non-empty error list
-    and must not raise."""
+def fuzz(name, base, validate, paths, rule_of, skip=None):
+    """Replace one field at a time with wrong-typed values. The validator must not raise, must return a
+    non-empty error list, and every error must start with a rule id from rule_of(path) (a set of ids)."""
     skip = skip or {}
     for path in paths:
-        bad_values = []
+        rules = rule_of(path)
+        problems = []
         for v in BAD:
             if any(same(v, s) for s in skip.get(path, ())):
                 continue
@@ -318,11 +410,18 @@ def fuzz(name, base, validate, paths, skip=None):
             try:
                 e = validate(obj)
             except Exception as ex:  # noqa: BLE001
-                bad_values.append("%r raised %s" % (v, type(ex).__name__))
+                problems.append("%r raised %s" % (v, type(ex).__name__))
                 continue
-            if not (isinstance(e, list) and e):
-                bad_values.append("%r accepted" % (v,))
-        check("X03 fuzz %s.%s" % (name, ".".join(map(str, path))), not bad_values, bad_values)
+            if not (isinstance(e, list) and e and all(any(x.startswith(r + ": ") for r in rules) for x in e)):
+                problems.append("%r -> %r" % (v, e))
+        check("X03 fuzz %s.%s expects only %s" % (name, ".".join(map(str, path)), "/".join(sorted(rules))), not problems, problems)
+
+def loads_rejects(data):
+    try:
+        R.loads_strict(data)
+        return "accepted"
+    except ValueError:
+        return "rejected"
 
 def strict_tests():
     loads = R.loads_strict
@@ -330,61 +429,92 @@ def strict_tests():
     check("X01 loads_strict accepts plain JSON (str)", loads('{"a":1}') == {"a": 1})
     for label, data in (("duplicate key", b'{"a":1,"a":2}'), ("nested duplicate key", b'{"x":{"a":1,"a":1}}'),
                         ("duplicate key in list item", b'[{"a":1,"a":2}]')):
-        try:
-            loads(data); got = "accepted"
-        except ValueError:
-            got = "rejected"
+        got = loads_rejects(data)
         check("X01 loads_strict rejects %s" % label, got == "rejected", got)
     for label, data in (("NaN", b'{"a":NaN}'), ("Infinity", b'{"a":Infinity}'), ("-Infinity", b'{"a":-Infinity}'),
-                        ("nested NaN", b'[[{"a":NaN}]]'), ("invalid UTF-8", b'\xff\xfe'), ("trailing garbage", b'{"a":1} x')):
-        try:
-            loads(data); got = "accepted"
-        except ValueError:
-            got = "rejected"
+                        ("nested NaN", b'[[{"a":NaN}]]'), ("invalid UTF-8", b'\xff\xfe'), ("trailing garbage", b'{"a":1} x'),
+                        ("exponent overflow 1e999", b'{"a":1e999}'), ("exponent overflow -1e999", b'[-1e999]'),
+                        ("exponent overflow 1E+400", b'1E+400'), ("overflow with fraction 1.5e999", b'{"a":[1.5e999]}'),
+                        ("nesting too deep", b"[" * 100000 + b"]" * 100000)):
+        got = loads_rejects(data)
         check("X02 loads_strict rejects %s" % label, got == "rejected", got)
-    # whole-input fuzz: any JSON value as the object under validation
-    for name, fn in (("run_record", R.validate_run_record), ("run_log", R.validate_run_log), ("task_json", R.validate_task_json),
-                     ("devset", lambda v: R.validate_devset(v, "0" * 64)), ("contamination", R.validate_contamination)):
+    check("X02 loads_strict accepts large but finite floats", loads(b'[1e300,-1.5e-300,0.0,1e-999]') == [1e300, -1.5e-300, 0.0, 0.0])
+    big = b"1" + b"0" * 400
+    check("X02 loads_strict leaves integers alone (400-digit integer)", loads(big) == int(big))
+    # whole-input fuzz: any JSON value as the object under validation; errors carry the validator's top-level rule
+    for name, fn, rule in (("run_record", R.validate_run_record, "R01"), ("run_log", R.validate_run_log, "R03"),
+                           ("task_json", R.validate_task_json, "T01"), ("devset", lambda v: R.validate_devset(v, "0" * 64), "D01"),
+                           ("contamination", R.validate_contamination, "R20")):
         outs = []
         for v in BAD + [{"x": [1]}, "{}"]:
             try:
                 e = fn(v)
-                if not (isinstance(e, list) and (e or fn is R.validate_run_log and v == [])):
+                if name == "run_log" and v == []:
+                    if e != []:
+                        outs.append("%r -> %r" % (v, e))
+                elif not starts_with(e, rule) and not (name == "run_log" and starts_with(e, "R01")):
                     outs.append("%r -> %r" % (v, e))
             except Exception as ex:  # noqa: BLE001
                 outs.append("%r raised %s" % (v, type(ex).__name__))
-        check("X03 fuzz %s: any JSON value as the whole input" % name, not outs, outs)
-    # non-string keys cannot come from JSON, but must still not crash the validators
-    for name, fn in (("run_record", R.validate_run_record), ("devset", lambda v: R.validate_devset(v, "0" * 64)),
-                     ("task_json", R.validate_task_json)):
+        check("X03 fuzz %s: any JSON value as the whole input expects only %s" % (name, rule), not outs, outs)
+    # Non-string keys cannot come from JSON (the contract says external input is standard JSON); this is a
+    # defensive check that must still return X03 errors and never raise, at any depth.
+    _raw, d0, _sha = load_devset_fixture()
+    first = sorted(d0["tasks"])[0]
+    def deep(mut):
+        d = copy.deepcopy(d0); mut(d); return d
+    nested_run = mutate(contamination=dict(GOOD["contamination"], **{"x": "unknown"}))
+    nested_run["contamination"][1] = "unknown"
+    cases = [("run_record", R.validate_run_record, {1: "a", None: "b", "x": 1}),
+             ("run_record nested in contamination", R.validate_run_record, nested_run),
+             ("run_log (record with a non-string key)", R.validate_run_log, [GOOD, {1: "a"}]),
+             ("contamination", R.validate_contamination, {1: "a"}),
+             ("task_json", R.validate_task_json, {1: "a", None: "b", "x": 1}),
+             ("devset top level", lambda v: R.validate_devset(v, "0" * 64), {1: "a", None: "b"}),
+             ("devset tasks keys", lambda v: R.validate_devset(v, "0" * 64), deep(lambda d: d["tasks"].update({5: d["tasks"][first]}))),
+             ("devset entry", lambda v: R.validate_devset(v, "0" * 64), deep(lambda d: d["tasks"][first].update({7: "x"}))),
+             ("devset nested task", lambda v: R.validate_devset(v, "0" * 64), deep(lambda d: d["tasks"][first]["task"].update({None: "x"}))),
+             ("devset nested self_test", lambda v: R.validate_devset(v, "0" * 64), deep(lambda d: d["tasks"][first]["self_test"].update({2: "x"})))]
+    for name, fn, v in cases:
         try:
-            e = fn({1: "a", None: "b", "x": 1})
-            check("X03 fuzz %s: non-string keys" % name, isinstance(e, list) and e != [], e)
+            e = fn(v)
         except Exception as ex:  # noqa: BLE001
-            check("X03 fuzz %s: non-string keys" % name, False, "raised %s" % type(ex).__name__)
-    fuzz("run_record", GOOD, R.validate_run_record, [(k,) for k in R.RECORD_REQUIRED if k != "contamination"],
+            e = "raised %s: %s" % (type(ex).__name__, ex)
+        check("X03 non-string keys: %s returns X03 errors" % name, starts_with(e, "X03"), e)
+    # field-by-field fuzz
+    RR = {"run_id": "R02", "task_key": "R04", "task_id": "R04", "task_version": "R06", "dimension": "R07",
+          "author_family": "R05", "adapter": "R08", "repeat": "R09", "track": "R10", "dataset_split": "R11",
+          "attempt_id": "R12", "outcome": "R13", "failure_category": "R14", "claim": "R15", "claim_status": "R16",
+          "verification": "R17", "duration_s": "R18"}
+    fuzz("run_record", GOOD, R.validate_run_record, [(k,) for k in RR], lambda p: {RR[p[0]]},
          skip={("run_id",): ["x"], ("attempt_id",): ["x"], ("outcome",): [None], ("failure_category",): [None],
                ("claim",): [None], ("claim_status",): [None]})
-    fuzz("run_record", GOOD, R.validate_run_record, [("contamination",)])
-    fuzz("run_record", GOOD, R.validate_run_record, [("contamination", k) for k in R.CONTAMINATION_KEYS])
+    fuzz("run_record", GOOD, R.validate_run_record, [("contamination",)], lambda p: {"R20"})
+    fuzz("run_record", GOOD, R.validate_run_record, [("contamination", k) for k in R.CONTAMINATION_KEYS], lambda p: {"R21"})
     for k in R.RECORD_OPTIONAL:
         base = dict(GOOD, **{k: SHA if k == "reference_solution_hash" else "v1"})
-        fuzz("run_record", base, R.validate_run_record, [(k,)], skip={(k,): ["x"]} if k != "reference_solution_hash" else None)
+        fuzz("run_record", base, R.validate_run_record, [(k,)], lambda p: {"R19"},
+             skip={(k,): ["x"]} if k != "reference_solution_hash" else None)
+    TT = {"schema_version": "T02", "task_id": "T03", "version": "T05", "dimension": "T06", "check_type": "T07", "title": "T08"}
     fuzz("task_json", {"schema_version": "0.1", "task_id": "drv-sum-list", "version": 1, "dimension": "math",
                        "check_type": "driver", "title": "t"}, R.validate_task_json,
-         [(k,) for k in R.TASK_KEYS], skip={("title",): ["x"]})
-    _raw, d0, _sha = load_devset_fixture()
+         [(k,) for k in R.TASK_KEYS], lambda p: {TT[p[0]]}, skip={("title",): ["x"]})
     drv = next(k for k, v in sorted(d0["tasks"].items()) if v["task"]["check_type"] == "driver")
     ans = next(k for k, v in sorted(d0["tasks"].items()) if v["task"]["check_type"] == "answer")
-    dv = lambda d: R.validate_devset(d, "0" * 64)
-    fuzz("devset", d0, dv, [("frozen",), ("frozen_at",), ("minimum_target",), ("meets_minimum",), ("tasks",)],
-         skip={("frozen",): [True], ("frozen_at",): ["x", 1.5], ("meets_minimum",): [True]})
-    fuzz("devset.entry", d0, dv, [("tasks", drv, k) for k in R.DEVSET_TASK_KEYS],
-         skip={("tasks", drv, "valid"): [True], ("tasks", drv, "author_family"): []})
-    fuzz("devset.task", d0, dv, [("tasks", drv, "task", k) for k in R.TASK_KEYS], skip={("tasks", drv, "task", "title"): ["x"]})
-    fuzz("devset.self_test.driver", d0, dv, [("tasks", drv, "self_test", k) for k in ("ref", "wrong")])
+    # devset fuzz uses the correct hash of each mutated document, so the hash rules (D15/D16) cannot fire and
+    # the rule that rejects the mutation must be the one that owns the mutated field
+    dv = lambda d: R.validate_devset(d, seal(d))
+    DT = {"frozen": {"D02"}, "frozen_at": {"D03"}, "minimum_target": {"D04"}, "meets_minimum": {"D05"},
+          "tasks": {"D05", "D06", "D07", "D08"}}
+    fuzz("devset", d0, dv, [(k,) for k in DT], lambda p: DT[p[0]],
+         skip={("frozen",): [True], ("frozen_at",): ["x", 1.5, -1], ("meets_minimum",): [True]})
+    DE = {"author_family": "D09", "source": "D10", "valid": "D11", "errors": "D12", "self_test": "D13", "task": "D14"}
+    fuzz("devset.entry", d0, dv, [("tasks", drv, k) for k in DE], lambda p: {DE[p[2]]}, skip={("tasks", drv, "valid"): [True], ("tasks", drv, "errors"): [[]]})
+    fuzz("devset.task", d0, dv, [("tasks", drv, "task", k) for k in R.TASK_KEYS], lambda p: {"D14"},
+         skip={("tasks", drv, "task", "title"): ["x"]})
+    fuzz("devset.self_test.driver", d0, dv, [("tasks", drv, "self_test", k) for k in ("ref", "wrong")], lambda p: {"D13"})
     fuzz("devset.self_test.answer", d0, dv, [("tasks", ans, "self_test", k) for k in ("ok", "expected_judges", "wrong_judges")],
-         skip={("tasks", ans, "self_test", "ok"): [True]})
+         lambda p: {"D13"}, skip={("tasks", ans, "self_test", "ok"): [True]})
 
 # ------------------------------------------------------------------ the contract's rule-to-test table must match
 def table_matches_tests():

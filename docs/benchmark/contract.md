@@ -1,13 +1,17 @@
 # Benchmark 数据契约 v0.1
 
-状态：B01 草案（修订 2）。依据：`g0/spec/koi-bench-spec.md`（rc5）§4、§4.8、§8.3、§8.4、§10，以及 `g0/lib/kb_evaltool.py`（`task-validate`、`answer-selftest`）和 `g0/kb-relay`（`g2()`、`pilot()`）的实际行为。机器可检验的实现见 `benchmark/records.py`，夹具见 `tests/fixtures/`，测试见 `tests/test_benchmark_contract.py`。
+状态：B01 草案（修订 3）。依据：`g0/spec/koi-bench-spec.md`（rc5）§4、§4.8、§8.3、§8.4、§10，以及 `g0/lib/kb_evaltool.py`（`task-validate`、`answer-selftest`）和 `g0/kb-relay`（`g2()`、`pilot()`）的实际行为。机器可检验的实现见 `benchmark/records.py`，夹具见 `tests/fixtures/`，测试见 `tests/test_benchmark_contract.py`。
 
 **来源标注的含义**：`§x` 表示冻结规范的条款；`实现` 表示 rc5 代码的实际行为，规范本身没有写；`本合同约定` 表示 B01 新定的规则，规范没有要求，随本合同变更。
 
 ## 0 通用规则
 
-- **所有外部输入都必须经过 `records.loads_strict(data: bytes)`**：拒绝重复键，拒绝 `NaN`、`Infinity`、`-Infinity`（§4 开头"所有 JSON 一律严格解析"）。解析失败抛 `ValueError`，调用方必须当作输入非法处理。
+- **所有外部输入都必须经过 `records.loads_strict(data: bytes)`**：拒绝重复键，拒绝 `NaN`、`Infinity`、`-Infinity`，拒绝指数溢出成非有限值的浮点数（如 `1e999`），拒绝嵌套过深（§4 开头"所有 JSON 一律严格解析"）。整数不受影响。解析失败抛 `ValueError`，调用方必须当作输入非法处理。
 - 所有校验函数只返回错误列表（空列表 = 合法），**对任意 JSON 值都不抛异常**：先做类型检查（`bool` 不算整数，`float` 不算整数），再做集合成员判断和正则匹配。
+- **错误信息格式**：每条错误都以规则编号加冒号开头，例如 `T09: missing check/expected.json`。规则编号与第 4 节对照表一致（T、D、R、X 加两位数字）。嵌套的错误保持外层规则编号在最前：运行日志里的单条记录错误写成 `R07: record 1: dimension`，devset 里嵌套的 `task` 错误写成 `D14: task <key>: T06: dimension`。
+- **非字符串键**：外部输入只会是标准 JSON 值（对象的键一定是字符串），所以非字符串键不会出现在 `loads_strict` 的结果里。校验函数仍然在最前面检查任意深度的非字符串键，发现即返回 `X03: non-string key ...`，这是防御性检查，不是对外部输入的承诺。
+- **读取失败与值为 null 是两件事**：任务包目录校验用专门的哨兵表示"文件缺失、读取失败或不是严格 JSON"，与"解析成功、值为 `null`"区分开。`task.json`、`check/expected.json`、`check/wrong_answer.json` 整体为 `null` 时，分别报 T01、T12、T13。
+- `validate_task_dir` 的参数必须是 `str` 或 `os.PathLike`，否则返回 `["T00: ..."]`，不抛异常。
 - 所有对象（包括 `contamination`、`self_test` 和 devset 条目）一律**不允许未知字段，也不允许缺字段**。
 - 本合同是数据契约，不是政策。"只允许结构孪生和虚构数据，禁止使用真实私有数据"（§8.3）是对任务作者的要求，不由校验器检查。
 
@@ -33,7 +37,7 @@
 | `version` | 整数，≥ 1 |
 | `dimension` | `engineering`、`long_horizon`、`math`、`troubleshooting`、`research_decision`、`tool_use`、`communication` 之一 |
 | `check_type` | `driver` 或 `answer` |
-| `title` | 非空字符串，≤ 200 字符 |
+| `title` | 非空字符串，≤ 200 字符（非空是本合同约定；rc5 只检查类型和最大长度） |
 
 自检（§8.3）：参考正确解必须 pass，错误解必须 fail。answer 型按规范化 JSON 的**语义**比较，字节不同但值相同的错误答案无效。driver 型自检要执行任务代码，静态校验器做不了（归 B03）。
 
@@ -70,7 +74,7 @@ relay 把每次运行追加为 `pilot-results.jsonl` 的一行 JSON。
 
 - **run_id 唯一**：同一份日志里不得出现两条相同的 `run_id`（`validate_run_log` 检查）。本合同约定。
 - **只追加**：记录写入后不修改、不删除，重试是新记录。这是本合同约定，由 relay 的追加加 fsync 写法保证，契约层验证不了（归 I04）。注意：§4.6 的"只追加"针对验证记录，§5.4 的"原始记录永远不会被后来成功的重试覆盖"针对 attempt 记录，都不是本日志的规则。
-- 不进入报告导出：claim 原文和原始 stdout（§10）。
+- 不进入报告导出：claim 原文和原始 stdout（§10）。这是报告导出的过滤行为，不是日志内容的规则，列为 R23（集成行为，归 I04）。
 
 字段（必需字段恰好为下列 18 个；可选 3 个来自 §4.8；其余一律拒绝）：
 
@@ -117,21 +121,22 @@ relay 把每次运行追加为 `pilot-results.jsonl` 的一行 JSON。
 
 | 编号 | 规则 | 来源 | 测试 |
 |---|---|---|---|
-| T01 | `task.json` 恰好 6 个字段 | §8.3 | 正例：2 个合法包；反例：多字段、缺字段 |
-| T02 | `schema_version` 为字符串 `"0.1"` | §8.3 | 反例：`"0.2"`、数字 |
-| T03 | `task_id` 符合格式 | 实现 | 反例：大写、过短、数字、列表、null |
+| T00 | `validate_task_dir` 的参数是 `str` 或 `os.PathLike` | 本合同约定 | 反例：None、整数、bytes、列表、字典、浮点 |
+| T01 | `task.json` 是恰好 6 个字段的对象 | §8.3 | 正例：2 个合法包及其同名临时副本；反例：多字段、缺字段、整体为 null、列表、字符串、数字 |
+| T02 | `schema_version` 为字符串 `"0.1"` | rc5 实现（§8.3 只列字段名） | 反例：`"0.2"`、数字 |
+| T03 | `task_id` 符合格式 | 实现 | 反例（目录同步改名）：大写、过短、49 字符、数字、列表、null；正例：3 和 48 字符 |
 | T04 | `task_id` 等于目录名 | 本合同约定 | 反例：目录名不同 |
 | T05 | `version` 为整数且 ≥ 1 | 本合同约定 | 反例：0、bool、浮点、字符串 |
 | T06 | `dimension` 为 7 个取值之一 | 实现 | 反例：未知值、列表、null |
 | T07 | `check_type` 为 driver 或 answer | §8.3 | 反例：其他值 |
-| T08 | `title` 非空且 ≤ 200 字符 | 实现 | 反例：空、过长 |
-| T09 | 必需文件 `prompt.md`、`input/`、`check/expected.json` | §8.3 | 反例：各缺一个；4 个非法夹具 |
-| T10 | driver 型需要 `driver.py`、`cases.json`、非空 `ref/`、非空 `wrong/` | §8.3 | 反例：缺 driver.py、缺 cases.json、缺或空 ref、缺或空 wrong |
+| T08 | `title` 非空且 ≤ 200 字符 | 本合同约定 | 反例：空、201 字符；正例：200 字符 |
+| T09 | 必需路径 `task.json`、`prompt.md`、`input/`（目录）、`check/expected.json` | §8.3 | 反例：各缺一个（expected.json 两种包型都测）、`input` 是文件、`prompt.md` 是目录 |
+| T10 | driver 型需要 `driver.py`、`cases.json`、非空 `ref/`、非空 `wrong/` | §8.3 | 反例：缺 driver.py、driver.py 是目录、缺 cases.json、缺或空 ref、缺或空 wrong、ref 只含空子目录；正例：文件在子目录里 |
 | T11 | answer 型需要 `wrong_answer.json` | §8.3 | 反例：缺文件 |
-| T12 | `expected.json` 的形状 | §8.3、实现 | 反例：driver 型 5 种、answer 型 4 种 |
-| T13 | `wrong_answer.json` 的形状 | §8.3、实现 | 反例：非对象、多键、answer 为 null |
+| T12 | `expected.json` 的顶层形状 | §8.3、实现 | 反例：driver 型 8 种、answer 型 7 种（含整体为 null） |
+| T13 | `wrong_answer.json` 的顶层形状 | §8.3、实现 | 反例：非对象、整体为 null、列表、多键、answer 为 null、空对象 |
 | T14 | answer 型错误答案与正确答案语义不同 | §8.3 | 反例：字节不同值相同、键顺序不同 |
-| T15 | 任务包里的 JSON 文件为严格 JSON | §4 | 反例：重复键、NaN、非法 JSON、非 UTF-8 |
+| T15 | 任务包里的 JSON 文件为严格 JSON | §4 | 反例：task.json、expected.json、wrong_answer.json、cases.json 里的真实重复键（直接写原始字节）、NaN、Infinity、`1e999`、非法 JSON、空文件、非 UTF-8、嵌套过深 |
 | T16 | driver 型自检：参考解 pass、错误解 fail | §8.3 | 未覆盖：需执行代码，归 B03 |
 | T17 | answer 型自检（`answer-selftest`） | §8.3 | 正例、反例（仅 Linux CI） |
 | T18 | `task-validate` 接受合法包、拒绝非法包 | 实现 | 正例 2、反例 3（仅 Linux CI） |
@@ -150,7 +155,7 @@ relay 把每次运行追加为 `pilot-results.jsonl` 的一行 JSON。
 | D13 | `self_test` 形状与结论正确且与 `check_type` 对应 | §8.3、实现 | 反例：driver 型 ref 未通过、wrong 未失败；answer 型 ok 为 false、判定值不符；未知字段、缺字段、形状错配、null |
 | D14 | `task` 合法且 `task_id` 等于键后缀 | 实现 | 反例：非法维度、未知字段、task_id 不一致、非对象 |
 | D15 | 记录的 SHA-256 为 64 位小写十六进制 | 实现 | 反例：大写、过短、空、null、数字、0x 前缀 |
-| D16 | 记录的 SHA-256 等于内容的哈希（冻结后改动可被发现） | §8.3、实现 | 反例：改标题、增任务、错误的哈希 |
+| D16 | 记录的 SHA-256 等于内容的哈希（冻结后改动可被发现） | §8.3、实现 | 反例：改标题、新增一个其余部分完全合法的任务（只触发本规则）、错误的哈希 |
 | D17 | rc5 写出的真实结构（含浮点 `frozen_at`、两个作者、两种 check_type）通过 | 实现 | 正例：夹具 `devset-rc5-shape.json`，字节与 relay 序列化一致 |
 | D18 | `pilot()` 开始前重算 devset 哈希并比对 | 实现 | 未覆盖：集成行为，归 I04 |
 | R01 | 恰好 18 个必需字段加 3 个可选字段，无未知字段 | §4.8 | 正例；反例：逐个缺字段、未知字段、非对象 |
@@ -171,13 +176,14 @@ relay 把每次运行追加为 `pilot-results.jsonl` 的一行 JSON。
 | R16 | `claim_status` 取值 | §4.4 | 反例：未知值 |
 | R17 | `verification` 取值 | 实现 | 反例：未知值 |
 | R18 | `duration_s` 为整数且 ≥ 0 | 实现 | 反例：负数、浮点、bool、字符串 |
-| R19 | 可选字段 `exposure_status`、`reference_solution_hash`、`evaluator_version` | §4.8、本合同约定 | 正例：全部可选字段、只有哈希；反例：哈希 5 种、空的另外两个 |
+| R19 | 可选字段 `exposure_status`、`reference_solution_hash`、`evaluator_version` | §4.8、本合同约定 | 正例：全部可选字段、只有哈希、两个字符串字段正好 200 字符；反例：哈希 5 种、空的另外两个、两个字符串字段 201 字符 |
 | R20 | `contamination` 恰好 4 个字段 | §4.8 | 反例：缺字段、未知字段、非对象 |
 | R21 | `contamination` 取值形式 | §4.8 | 正例：4 种形式；反例：11 种 |
 | R22 | 运行记录日志只追加写入 | 本合同约定 | 未覆盖：集成行为，归 I04 |
+| R23 | 报告导出不含 claim 原文和原始 stdout | §10 | 未覆盖：集成行为，归 I04 |
 | X01 | `loads_strict` 拒绝重复键 | §4 | 正例：普通 JSON；反例：顶层、嵌套、列表内 |
-| X02 | `loads_strict` 拒绝 NaN、Infinity、-Infinity | §4 | 反例：6 种（含非法 UTF-8、尾部垃圾） |
-| X03 | 任意类型输入只返回错误列表，不抛异常 | 本合同约定 | 模糊测试：每个字段代入 14 种错误值；整体输入；非字符串键 |
+| X02 | `loads_strict` 拒绝 NaN、Infinity、-Infinity、指数溢出的浮点数，整数不受影响 | §4 | 反例：NaN、Infinity、`1e999` 等 4 种溢出、非法 UTF-8、尾部垃圾、嵌套过深；正例：大而有限的浮点数、400 位整数 |
+| X03 | 任意类型输入只返回错误列表，不抛异常；错误以拥有该字段的规则编号开头；非字符串键返回 `X03: ...`（防御性检查） | 本合同约定 | 模糊测试：每个字段代入 14 种错误值并断言规则编号（devset 用被测文档的正确哈希）；整体输入；10 种位置的非字符串键 |
 | X04 | 外部输入必须经过 `loads_strict` | 本合同约定 | 未覆盖：集成行为，归 I04 |
 
 ## 5 已知差距（rc5 实现与本合同的差异）

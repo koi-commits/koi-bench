@@ -5,6 +5,7 @@ Not part of the trusted base (g0/). Rules follow spec §4.8, §8.3, §8.4, §10 
 
 Every validator returns a list of problems (empty list = valid) and never raises, whatever JSON value it is
 given: types are checked first (bool is not an int), then set membership and regular expressions.
+Every problem string starts with the contract rule id and a colon, e.g. "T09: missing check/expected.json".
 External input must enter through loads_strict().
 """
 import hashlib
@@ -47,8 +48,12 @@ class StrictJSONError(ValueError):
     pass
 
 
+_FAIL = object()   # sentinel: a file could not be read or parsed (distinct from a parsed JSON null)
+
+
 def loads_strict(data):
-    """Parse external JSON (bytes or str): duplicate keys and NaN/Infinity/-Infinity are rejected."""
+    """Parse external JSON (bytes or str). Rejected: duplicate keys, NaN/Infinity/-Infinity, and floats that
+    overflow to infinity (1e999). Raises ValueError (StrictJSONError or json/Unicode errors) on any problem."""
     def pairs(items):
         d = {}
         for k, v in items:
@@ -59,9 +64,18 @@ def loads_strict(data):
 
     def bad_const(c):
         raise StrictJSONError("non-standard number: %s" % c)
+
+    def parse_float(s):
+        v = float(s)
+        if not math.isfinite(v):
+            raise StrictJSONError("number out of range: %s" % s[:40])
+        return v
     if isinstance(data, bytes):
         data = data.decode("utf-8")
-    return json.loads(data, object_pairs_hook=pairs, parse_constant=bad_const)
+    try:
+        return json.loads(data, object_pairs_hook=pairs, parse_constant=bad_const, parse_float=parse_float)
+    except RecursionError:
+        raise StrictJSONError("nesting too deep") from None
 
 
 # ---------------------------------------------------------------- type helpers (no exceptions on any input)
@@ -86,33 +100,70 @@ def _match(rx, x):
     return isinstance(x, str) and rx.fullmatch(x) is not None
 
 
-def _keys(obj, required, optional=()):
+def _nonstr_key(obj):
+    """repr of the first non-string dict key anywhere inside obj, or None. Cannot happen for data parsed by
+    loads_strict (JSON keys are strings); a defensive check so that no validator crashes on it."""
+    stack, seen = [obj], set()
+    while stack:
+        x = stack.pop()
+        if isinstance(x, (dict, list)):
+            if id(x) in seen:
+                continue
+            seen.add(id(x))
+        if isinstance(x, dict):
+            for k, v in x.items():
+                if not isinstance(k, str):
+                    return repr(k)[:60]
+                stack.append(v)
+        elif isinstance(x, list):
+            stack.extend(x)
+    return None
+
+
+def _x03(obj):
+    k = _nonstr_key(obj)
+    return [] if k is None else ["X03: non-string key %s" % k]
+
+
+def _keys(obj, rule, required, optional=(), prefix=""):
     allowed = set(required) | set(optional)
-    errs = ["unknown field %s" % repr(k)[:60] for k in sorted(obj, key=repr) if k not in allowed]
-    errs += ["missing field %s" % k for k in required if k not in obj]
+    errs = ["%s: %sunknown field %s" % (rule, prefix, repr(k)[:60]) for k in sorted(obj) if k not in allowed]
+    errs += ["%s: %smissing field %s" % (rule, prefix, k) for k in required if k not in obj]
     return errs
+
+
+def _reprefix(errs, ctx):
+    """'R02: run_id' -> 'R02: <ctx>run_id' (the rule id stays first)."""
+    out = []
+    for e in errs:
+        rule, _, rest = e.partition(": ")
+        out.append("%s: %s%s" % (rule, ctx, rest))
+    return out
 
 
 # ---------------------------------------------------------------- task.json
 def validate_task_json(t):
     """Problems with a parsed task.json (spec §8.3)."""
     if not isinstance(t, dict):
-        return ["task.json: not an object"]
-    errs = ["task.json: " + e for e in _keys(t, TASK_KEYS)]
+        return ["T01: task.json is not an object"]
+    errs = _x03(t)
+    if errs:
+        return errs
+    errs = _keys(t, "T01", TASK_KEYS, prefix="task.json: ")
     if errs:
         return errs
     if t["schema_version"] != "0.1" or not isinstance(t["schema_version"], str):
-        errs.append("schema_version")
+        errs.append("T02: schema_version must be the string \"0.1\"")
     if not _match(TASK_ID, t["task_id"]):
-        errs.append("task_id")
+        errs.append("T03: task_id format")
     if not _is_int(t["version"]) or t["version"] < 1:
-        errs.append("version")
+        errs.append("T05: version must be an integer >= 1")
     if not _in(t["dimension"], DIMENSIONS):
-        errs.append("dimension")
+        errs.append("T06: dimension")
     if not _in(t["check_type"], ("driver", "answer")):
-        errs.append("check_type")
+        errs.append("T07: check_type")
     if not _is_str(t["title"]) or len(t["title"]) > 200:
-        errs.append("title")
+        errs.append("T08: title must be a non-empty string of at most 200 characters")
     return errs
 
 
@@ -120,16 +171,18 @@ def _canon(x):
     return json.dumps(x, sort_keys=True, separators=(",", ":"))
 
 
-def _load_json_file(path, label, errs):
+def _load_json_file(path, label, errs, missing_rule):
+    """Parsed JSON, or _FAIL (with an error appended) if the file is missing, unreadable or not strict JSON.
+    A file that parses to JSON null returns None, which is a value like any other."""
     if not os.path.isfile(path):
-        errs.append("missing " + label)
-        return None
+        errs.append("%s: missing %s" % (missing_rule, label))
+        return _FAIL
     try:
         with open(path, "rb") as f:
             return loads_strict(f.read())
-    except ValueError as e:
-        errs.append("%s: not strict JSON (%s)" % (label, type(e).__name__))
-        return None
+    except (OSError, ValueError) as e:
+        errs.append("T15: %s is not strict JSON (%s)" % (label, type(e).__name__))
+        return _FAIL
 
 
 def _has_file(d):
@@ -139,105 +192,117 @@ def _has_file(d):
 def validate_task_dir(path):
     """Problems with a task package directory tasks/<task_id>/ (spec §8.3). Static checks only: the
     reference/wrong-solution self-test of driver tasks needs code execution (B03)."""
+    try:
+        path = os.fspath(path)
+    except TypeError:
+        path = None
+    if not isinstance(path, str):
+        return ["T00: path must be a str or os.PathLike"]
     errs = []
-    t = _load_json_file(os.path.join(path, "task.json"), "task.json", errs)
-    if t is None:
+    t = _load_json_file(os.path.join(path, "task.json"), "task.json", errs, "T09")
+    if t is _FAIL:
         return errs
     errs += validate_task_json(t)
     ctype = t.get("check_type") if isinstance(t, dict) else None
-    if isinstance(t, dict) and isinstance(t.get("task_id"), str) and t["task_id"] != os.path.basename(os.path.normpath(path)):
-        errs.append("task_id does not match directory name")
+    if isinstance(t, dict) and isinstance(t.get("task_id"), str) and t["task_id"] != os.path.basename(os.path.abspath(path)):
+        errs.append("T04: task_id does not match directory name")
     if not os.path.isfile(os.path.join(path, "prompt.md")):
-        errs.append("missing prompt.md")
+        errs.append("T09: missing prompt.md")
     if not os.path.isdir(os.path.join(path, "input")):
-        errs.append("missing input/")
-    expected = _load_json_file(os.path.join(path, "check", "expected.json"), "check/expected.json", errs)
+        errs.append("T09: missing input/")
+    expected = _load_json_file(os.path.join(path, "check", "expected.json"), "check/expected.json", errs, "T09")
     if ctype == "driver":
         if not os.path.isfile(os.path.join(path, "check", "driver.py")):
-            errs.append("missing check/driver.py")
-        _load_json_file(os.path.join(path, "check", "cases.json"), "check/cases.json", errs)
+            errs.append("T10: missing check/driver.py")
+        _load_json_file(os.path.join(path, "check", "cases.json"), "check/cases.json", errs, "T10")
         for name in ("check/ref", "check/wrong"):
             if not _has_file(os.path.join(path, name)):
-                errs.append("missing or empty " + name)
-        if expected is not None and not (isinstance(expected, dict) and list(expected) == ["results"]
-                                         and isinstance(expected["results"], list) and expected["results"]):
-            errs.append('check/expected.json: must be {"results": [non-empty list]}')
+                errs.append("T10: missing or empty " + name)
+        if expected is not _FAIL and not (isinstance(expected, dict) and list(expected) == ["results"]
+                                          and isinstance(expected["results"], list) and expected["results"]):
+            errs.append('T12: check/expected.json must be {"results": [non-empty list]}')
     elif ctype == "answer":
-        wrong = _load_json_file(os.path.join(path, "check", "wrong_answer.json"), "check/wrong_answer.json", errs)
+        wrong = _load_json_file(os.path.join(path, "check", "wrong_answer.json"), "check/wrong_answer.json", errs, "T11")
         expected_ok = isinstance(expected, dict) and list(expected) == ["answer"] and expected["answer"] is not None
-        if expected is not None and not expected_ok:
-            errs.append('check/expected.json: must be {"answer": <non-null>}')
+        if expected is not _FAIL and not expected_ok:
+            errs.append('T12: check/expected.json must be {"answer": <non-null>}')
         wrong_ok = isinstance(wrong, dict) and list(wrong) == ["answer"] and wrong["answer"] is not None
-        if wrong is not None and not wrong_ok:
-            errs.append('check/wrong_answer.json: must be {"answer": <non-null>}')
+        if wrong is not _FAIL and not wrong_ok:
+            errs.append('T13: check/wrong_answer.json must be {"answer": <non-null>}')
         if expected_ok and wrong_ok and _canon(expected["answer"]) == _canon(wrong["answer"]):
-            errs.append("wrong answer is semantically equal to the expected answer")
+            errs.append("T14: wrong answer is semantically equal to the expected answer")
     return errs
 
 
 # ---------------------------------------------------------------- contamination and run records
 def validate_contamination(c):
     if not isinstance(c, dict):
-        return ["contamination: not an object"]
-    errs = ["contamination: " + e for e in _keys(c, CONTAMINATION_KEYS)]
+        return ["R20: contamination is not an object"]
+    errs = _x03(c)
+    if errs:
+        return errs
+    errs = _keys(c, "R20", CONTAMINATION_KEYS, prefix="contamination: ")
     for k in CONTAMINATION_KEYS:
         if k in c and not _match(CONTAMINATION_VALUE, c[k]):
-            errs.append("contamination.%s: bad value" % k)
+            errs.append("R21: contamination.%s has a bad value" % k)
     return errs
 
 
 def validate_run_record(obj):
     """Problems with one run record (spec §4.8, §8.4, §10 and the rc5 pilot() row)."""
     if not isinstance(obj, dict):
-        return ["record: not an object"]
-    errs = _keys(obj, RECORD_REQUIRED, RECORD_OPTIONAL)
+        return ["R01: record is not an object"]
+    errs = _x03(obj)
+    if errs:
+        return errs
+    errs = _keys(obj, "R01", RECORD_REQUIRED, RECORD_OPTIONAL)
     if errs:
         return errs
     if not _match(RUN_ID, obj["run_id"]):
-        errs.append("run_id")
+        errs.append("R02: run_id format")
     if not _match(TASK_ID, obj["task_id"]):
-        errs.append("task_id")
+        errs.append("R04: task_id format")
     m = TASK_KEY.fullmatch(obj["task_key"]) if isinstance(obj["task_key"], str) else None
     if m is None or m.group(2) != obj["task_id"]:
-        errs.append("task_key")
+        errs.append("R04: task_key must be <claude|codex>:<task_id> with the same task_id")
     elif obj["author_family"] != ADAPTER_FAMILY[m.group(1)]:
-        errs.append("author_family does not match task_key prefix")
-    if not _is_int(obj["task_version"]) or obj["task_version"] < 1:
-        errs.append("task_version")
-    if not _in(obj["dimension"], DIMENSIONS):
-        errs.append("dimension")
+        errs.append("R05: author_family does not match task_key prefix")
     if not _is_str(obj["author_family"]):
-        errs.append("author_family")
+        errs.append("R05: author_family must be a non-empty string")
+    if not _is_int(obj["task_version"]) or obj["task_version"] < 1:
+        errs.append("R06: task_version must be an integer >= 1")
+    if not _in(obj["dimension"], DIMENSIONS):
+        errs.append("R07: dimension")
     if not isinstance(obj["adapter"], str) or obj["adapter"] not in ADAPTER_TRACK:
-        errs.append("adapter")
+        errs.append("R08: adapter")
     elif obj["track"] != ADAPTER_TRACK[obj["adapter"]]:
-        errs.append("track does not match adapter")
+        errs.append("R10: track does not match adapter")
     if not _in(obj["track"], ("S-A", "S-B")):
-        errs.append("track")
+        errs.append("R10: track")
     if not _is_int(obj["repeat"]) or obj["repeat"] < 0:
-        errs.append("repeat")
+        errs.append("R09: repeat must be an integer >= 0")
     if obj["dataset_split"] != "development" or not isinstance(obj["dataset_split"], str):
-        errs.append("dataset_split")
+        errs.append("R11: dataset_split must be development")
     if not _is_str(obj["attempt_id"]):
-        errs.append("attempt_id")
+        errs.append("R12: attempt_id must be a non-empty string")
     if not _in(obj["outcome"], OUTCOMES):
-        errs.append("outcome")
+        errs.append("R13: outcome")
     if not _in(obj["failure_category"], FAILURE_CATEGORIES):
-        errs.append("failure_category")
+        errs.append("R14: failure_category")
     if not _in(obj["claim"], CLAIM_VALUES):
-        errs.append("claim")
+        errs.append("R15: claim")
     if not _in(obj["claim_status"], CLAIM_STATUS):
-        errs.append("claim_status")
+        errs.append("R16: claim_status")
     if not _in(obj["verification"], VERIFICATIONS):
-        errs.append("verification")
+        errs.append("R17: verification")
     if not _is_int(obj["duration_s"]) or obj["duration_s"] < 0:
-        errs.append("duration_s")
+        errs.append("R18: duration_s must be an integer >= 0")
     if "exposure_status" in obj and (not _is_str(obj["exposure_status"]) or len(obj["exposure_status"]) > 200):
-        errs.append("exposure_status")
+        errs.append("R19: exposure_status must be a non-empty string of at most 200 characters")
     if "reference_solution_hash" in obj and not _match(SHA256_PREFIXED, obj["reference_solution_hash"]):
-        errs.append("reference_solution_hash")
+        errs.append("R19: reference_solution_hash must be sha256:<64 hex>")
     if "evaluator_version" in obj and (not _is_str(obj["evaluator_version"]) or len(obj["evaluator_version"]) > 200):
-        errs.append("evaluator_version")
+        errs.append("R19: evaluator_version must be a non-empty string of at most 200 characters")
     return errs + validate_contamination(obj["contamination"])
 
 
@@ -245,14 +310,14 @@ def validate_run_log(records):
     """Whole run log: every record valid and run_id unique. (Append-only is a property of how the log is
     written, not of its content, see contract §3.)"""
     if not isinstance(records, list):
-        return ["run log: not a list"]
+        return ["R03: run log is not a list"]
     errs, seen = [], set()
     for i, r in enumerate(records):
-        errs += ["record %d: %s" % (i, e) for e in validate_run_record(r)]
+        errs += _reprefix(validate_run_record(r), "record %d: " % i)
         rid = r.get("run_id") if isinstance(r, dict) else None
         if isinstance(rid, str):
             if rid in seen:
-                errs.append("record %d: duplicate run_id %s" % (i, rid))
+                errs.append("R03: record %d: duplicate run_id %s" % (i, rid))
             seen.add(rid)
     return errs
 
@@ -264,68 +329,70 @@ def devset_bytes(obj):
 
 
 def _validate_self_test(st, check_type):
-    want = SELF_TEST_DRIVER if check_type == "driver" else SELF_TEST_ANSWER if check_type == "answer" else None
-    if want is None:
-        return ["self_test: unknown check_type"]
+    want = SELF_TEST_DRIVER if check_type == "driver" else SELF_TEST_ANSWER
     if not isinstance(st, dict):
-        return ["self_test: not an object"]
-    errs = ["self_test: " + e for e in _keys(st, tuple(want))]
+        return ["D13: self_test is not an object"]
+    errs = _keys(st, "D13", tuple(want), prefix="self_test: ")
     if errs:
         return errs
-    return ["self_test.%s: must be %r" % (k, v) for k, v in want.items() if not _in(st[k], (v,))]
+    return ["D13: self_test.%s must be %r" % (k, v) for k, v in want.items() if not _in(st[k], (v,))]
 
 
 def _validate_devset_task(key, meta):
     p = "task %s: " % (key if isinstance(key, str) else repr(key)[:60])
     m = TASK_KEY.fullmatch(key) if isinstance(key, str) else None
-    errs = [] if m else [p + "key must be <claude|codex>:<task_id>"]
+    errs = [] if m else ["D07: " + p + "key must be <claude|codex>:<task_id>"]
     if not isinstance(meta, dict):
-        return errs + [p + "not an object"]
-    errs += [p + e for e in _keys(meta, DEVSET_TASK_KEYS)]
-    if any(e.startswith(p + "missing") or e.startswith(p + "unknown") for e in errs):
-        return errs
+        return errs + ["D08: " + p + "not an object"]
+    shape = _keys(meta, "D08", DEVSET_TASK_KEYS, prefix=p)
+    if shape:
+        return errs + shape
     if m and meta["author_family"] != ADAPTER_FAMILY[m.group(1)]:
-        errs.append(p + "author_family does not match key prefix")
+        errs.append("D09: " + p + "author_family does not match key prefix")
     if not _match(SHA256_PREFIXED, meta["source"]):
-        errs.append(p + "source must be sha256:<64 hex>")
+        errs.append("D10: " + p + "source must be sha256:<64 hex>")
     if meta["valid"] is not True:
-        errs.append(p + "valid is not true")
+        errs.append("D11: " + p + "valid is not true")
     if not (isinstance(meta["errors"], list) and not meta["errors"]):
-        errs.append(p + "errors must be an empty list")
+        errs.append("D12: " + p + "errors must be an empty list")
     t = meta["task"]
-    errs += [p + e for e in validate_task_json(t)]
+    errs += ["D14: %s%s" % (p, e) for e in validate_task_json(t)]
     if isinstance(t, dict):
         if m and t.get("task_id") != m.group(2):
-            errs.append(p + "key does not match task_id")
-        errs += [p + e for e in _validate_self_test(meta["self_test"], t.get("check_type"))]
+            errs.append("D14: " + p + "key does not match task_id")
+        if _in(t.get("check_type"), ("driver", "answer")):
+            errs += _reprefix(_validate_self_test(meta["self_test"], t["check_type"]), p)
     return errs
 
 
 def validate_devset(obj, sha256):
     """Problems with a frozen Development Set and its recorded SHA-256 (64 lowercase hex)."""
     if not isinstance(obj, dict):
-        return ["devset: not an object"]
-    errs = _keys(obj, DEVSET_KEYS)
+        return ["D01: devset is not an object"]
+    errs = _x03(obj)
+    if errs:
+        return errs
+    errs = _keys(obj, "D01", DEVSET_KEYS)
     if errs:
         return errs
     if obj["frozen"] is not True:
-        errs.append("frozen")
+        errs.append("D02: frozen must be true")
     fa = obj["frozen_at"]
     if not (_is_num(fa) or _is_str(fa)):
-        errs.append("frozen_at")
+        errs.append("D03: frozen_at must be a finite number or a non-empty string")
     mt = obj["minimum_target"]
     if not _is_int(mt) or mt < 1:
-        errs.append("minimum_target")
+        errs.append("D04: minimum_target must be an integer >= 1")
     tasks = obj["tasks"]
     if not isinstance(tasks, dict) or not tasks:
-        errs.append("tasks: empty or not an object")
+        errs.append("D06: tasks must be a non-empty object")
         tasks = {}
     if not isinstance(obj["meets_minimum"], bool) or (_is_int(mt) and obj["meets_minimum"] != (len(tasks) >= mt)):
-        errs.append("meets_minimum")
-    for key in sorted(tasks, key=repr):
+        errs.append("D05: meets_minimum must be a bool equal to len(tasks) >= minimum_target")
+    for key in sorted(tasks):
         errs += _validate_devset_task(key, tasks[key])
     if not _match(SHA256_HEX, sha256):
-        errs.append("sha256: not 64 lowercase hex")
+        errs.append("D15: sha256 must be 64 lowercase hex")
     elif hashlib.sha256(devset_bytes(obj)).hexdigest() != sha256:
-        errs.append("sha256: does not match devset content")
+        errs.append("D16: sha256 does not match devset content")
     return errs
