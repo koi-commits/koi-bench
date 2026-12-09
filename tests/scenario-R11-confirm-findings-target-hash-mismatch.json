@@ -4,6 +4,7 @@
  "spec_refs": [
   "ADR-002 B3",
   "ADR-002 B4",
+  "ADR-003 A6",
   "§4.5"
  ],
  "fake_supervisor": {
@@ -44,7 +45,7 @@
    },
    "limits": {
     "timeout_seconds": 1800,
-    "max_attempts_per_stage": 2,
+    "max_attempts_per_stage": 1,
     "max_review_rounds": 2,
     "max_artifact_bytes": 52428800
    }
@@ -82,10 +83,13 @@
   },
   {
    "after_step": 2,
-   "path": "jobs.0.attempts.0.failure_category",
-   "in": [
-    "unclassified"
-   ]
+   "path": "jobs.0.attempts.1.role",
+   "equals": "reviewer"
+  },
+  {
+   "after_step": 2,
+   "path": "jobs.0.attempts.1.failure_category",
+   "equals": "unclassified"
   }
  ],
  "oracle": true
