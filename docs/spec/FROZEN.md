@@ -15,7 +15,7 @@
 
 - §8.2 的 S1–S6 不再作为开发路径；
 - R5-05 中"Pilot 需要 G1_PASS"的规定，改为两个门禁；
-- `deadlines.json` 的含义改变（ADR-003 B4 已进一步修订：字段 `deadlines_raw` 改为 `provider_limits_raw`，有效截止时间 = min(授权窗口, provider 使用限制)）。
+- `deadlines.json` 的含义改变。ADR-003 B4 已进一步修订，涉及两个文件：`authorization.json` 中宿主原始输入字段 `deadlines_raw` 改为 `provider_limits_raw`；`deadlines.json` 的结构改为每个 provider 一条 `{authorization_window_end, provider_limit, effective}`，有效截止时间 = min(授权窗口, provider 使用限制)，并与已批准的授权绑定。
 
 ## 修改途径
 

@@ -57,3 +57,7 @@
 
 - 冻结的规范只能通过两种途径修改：一是提交 ADR PR（`docs/adr/ADR-NNN-*.md`），双方审查后由 koi 批准；二是依据 G0 实测证据修改，证据附在 PR 中。
 - 修改 Backlog：先编辑 `tools/backlog_source.py`，再运行 `python3 tools/gen_backlog.py`，然后在 PR 中用 `tools/create_github_backlog.py --mode update --keys ...` 的 dry-run 输出展示改动。
+
+## 9. 运维提示
+
+- relay 读取的 gate 相关 JSON（`authorization.json`、`deadlines.json`、`reports/*.json` 等）带 UTF-8 BOM 时会被拒绝（fail closed，保持不变）。在 Windows 上用工具写入这类文件时不要带 BOM。
