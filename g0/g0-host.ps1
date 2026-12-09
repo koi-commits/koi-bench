@@ -220,13 +220,15 @@ if ($Stage -in @('RunG1', 'RunG2', 'RunPilot')) {
 if ($Stage -eq 'Export') { Export; exit 0 }
 
 function HaltVerdict([int]$rc, [string[]]$lines) {
-    # True only if wsl.exe exited 0 AND the raw supervisor stdout has exactly one "complete" key
-    # (case-insensitive) and exactly one literal '"complete": true'. No JSON parsing (PS 5.1 is lax).
+    # True only if wsl.exe exited 0 AND the last non-empty output line (trailing CR removed) is exactly the
+    # sentinel kb-supervisor prints after the report when the halt is complete. The host does not parse JSON.
     if ($rc -ne 0) { return $false }
-    $raw = $lines -join "`n"
-    return ($raw.TrimStart().StartsWith('{')) -and
-           (([regex]::Matches($raw, '"complete"\s*:', 'IgnoreCase')).Count -eq 1) -and
-           (([regex]::Matches($raw, '"complete": true[,}\s]')).Count -eq 1)
+    $last = $null
+    foreach ($l in $lines) {
+        $t = ([string]$l).TrimEnd("`r")
+        if ($t.Trim() -ne '') { $last = $t }
+    }
+    return ($null -ne $last) -and ($last -ceq 'KB_HALT_COMPLETE')
 }
 
 if ($Stage -eq 'Halt') {

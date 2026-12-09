@@ -543,6 +543,9 @@ def cmd_halt():
           "stopped_units": sorted(set(phase1 + phase2))})
     if not complete:
         die(4, "halt incomplete")
+    # Sentinel for the Windows host, which does not parse JSON: printed only here, on its own line, after the report.
+    sys.stdout.write("KB_HALT_COMPLETE\n")
+    sys.stdout.flush()
 
 
 def cmd_halt_check():
