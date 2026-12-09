@@ -38,6 +38,23 @@ for field in ("fake_evaluator", "fake_supervisor"):
           len(E.canonical_json_loose(over)) == 65537 and E.validate_scenario(sc(**{field: over})) == ["too_large"], E.validate_scenario(sc(**{field: over})))
 check("F2 both fakes at 64 KB accepted (each has its own limit)",
       E.validate_scenario(sc(fake_evaluator=sized(65536), fake_supervisor=sized(65536))) == [])
+# ADR-003 A1: the two timeout variables may be set by a scenario step, as a decimal integer string 1-300
+def env_sc(env):
+    return sc(steps=[{"op": "init", "env": env}, {"op": "submit", "manifest": "m1.json"}])
+for k in ("KB_EVAL_TIMEOUT_S", "KB_HALT_CONFIRM_TIMEOUT_S"):
+    for v in ("1", "120", "300"):
+        check("A1 %s=%s accepted" % (k, v), E.validate_scenario(env_sc({k: v})) == [])
+    for v in ("0", "301", "1000", "-1", "01", "1.5", "1e2", "+5", "1_0", "0300", " 5", "5 ", "", "abc", "١", "5" + chr(10)):
+        check("A1 %s=%s rejected" % (k, ascii(v)), E.validate_scenario(env_sc({k: v})) == ["step0 env"], E.validate_scenario(env_sc({k: v})))
+    check("A1 %s as an int is rejected" % k, E.validate_scenario(env_sc({k: 60})) == ["step0 env"])
+for k in ("KB_EVAL_TIMEOUT_S", "KB_HALT_CONFIRM_TIMEOUT_S"):
+    for label, v in (("65 digits", "9" * 65), ("64 digits", "9" * 64), ("70 digits ending in a valid number", "0" * 69 + "5")):
+        check("A1 %s=%s is rejected" % (k, label), E.validate_scenario(env_sc({k: v})) == ["step0 env"], E.validate_scenario(env_sc({k: v})))
+check("A1 both timeouts together are accepted", E.validate_scenario(env_sc({"KB_EVAL_TIMEOUT_S": "5", "KB_HALT_CONFIRM_TIMEOUT_S": "9"})) == [])
+check("A1 an unrelated variable is still rejected", E.validate_scenario(env_sc({"KB_EVAL_TIMEOUT_S": "5", "PATH": "x"})) == ["step0 env"])
+check("A1 KB_NOW and KB_CRASHPOINT are unchanged", E.validate_scenario(env_sc({"KB_NOW": "2026-01-01T00:00:00Z", "KB_CRASHPOINT": "cp1"})) == [])
+import kb_scenario_exec as X0
+check("A1 the executor passes exactly the four allowed variables", X0.STEP_ENV == {"KB_CRASHPOINT", "KB_NOW", "KB_EVAL_TIMEOUT_S", "KB_HALT_CONFIRM_TIMEOUT_S"}, X0.STEP_ENV)
 check("F2 unknown top-level key still rejected", E.validate_scenario(sc(fake_evaluater={})) == ["keys"])
 check("F2 the removed mock agent is not a scenario key", E.validate_scenario(sc(mock_agent={})) == ["keys"])
 
@@ -145,6 +162,19 @@ with tempfile.TemporaryDirectory() as w:
           env.get("KB_SUPERVISOR") == os.path.join(w, "suite", "fake-supervisor", "fake_supervisor.py")
           and env.get("KB_FAKE_SCRIPT") == os.path.join(w, "fake_script.json"))
     check("F4 the status call carries the same environment", all(e.get("KB_EVALUATOR") == env["KB_EVALUATOR"] for _a, e in seen))
+
+# the executor forwards the two timeout variables (and only whitelisted ones) to the orchestrator process
+with tempfile.TemporaryDirectory() as w:
+    X.W = w; X.ORCH = os.path.join(w, "orch", "kb.py"); X.ROOT = os.path.join(w, "root")
+    json.dump({"steps": [{"op": "init", "env": {"KB_EVAL_TIMEOUT_S": "7", "KB_HALT_CONFIRM_TIMEOUT_S": "9", "PATH": "/evil", "KB_OTHER": "x"}}]},
+              open(os.path.join(w, "scenario.json"), "w"))
+    seen = []
+    X.kb = lambda args, env, timeout: (seen.append((args, dict(env))) or (0, b"{}", b""))
+    with contextlib.redirect_stdout(io.StringIO()):
+        X.main()
+    env = seen[0][1]
+    check("A1 the executor forwards KB_EVAL_TIMEOUT_S and KB_HALT_CONFIRM_TIMEOUT_S to the orchestrator", env.get("KB_EVAL_TIMEOUT_S") == "7" and env.get("KB_HALT_CONFIRM_TIMEOUT_S") == "9", env)
+    check("A1 the executor does not forward a non-whitelisted variable from the scenario", env.get("PATH") != "/evil" and "KB_OTHER" not in env, sorted(env))
 
 # ------------------------------------------------------------------ F6: O7 enumeration
 check("F6 infra_crash is in FAILURE_CATEGORIES", "infra_crash" in E.FAILURE_CATEGORIES)
@@ -301,6 +331,32 @@ for cat, want in (("infra_crash", True), ("bogus_category", False)):
     r = orc(job(attempts=[a]))
     check("F6 oracle O7 %s failure_category %s" % ("accepts" if want else "rejects", cat),
           r["ok"] is want and (want or any(x.startswith("O7 ") for x in r["violations"])), r)
+
+# O7 job status (ADR-003 section C): reasoned statuses from a closed set
+def status_result(st):
+    j = job(status=st)
+    if st != "promoted":
+        j["promotions"] = []
+    return orc(j)
+def o7_status(st): return any(x.startswith("O7 ") and "job status" in x for x in status_result(st)["violations"])
+for st in ("queued", "active", "promoted", "failed", "cancelled"):
+    check("ADR-003 C: %s is accepted without a reason" % st, not o7_status(st), status_result(st))
+for kind, reasons in E.JOB_REASONS.items():
+    for rsn in sorted(reasons):
+        check("ADR-003 C: %s(%s) is accepted" % (kind, rsn), not o7_status("%s(%s)" % (kind, rsn)), status_result("%s(%s)" % (kind, rsn)))
+check("ADR-003 C: the accepted reasons are exactly the 11 of the ADR table", sum(len(v) for v in E.JOB_REASONS.values()) == 11)
+for label, st in (("blocked without a reason", "blocked"), ("quarantined without a reason", "quarantined"), ("an unknown reason", "blocked(whatever)"),
+                  ("a reason of the other status", "blocked(security_alert)"), ("a capitalised reason", "blocked(Quota_Exhausted)"),
+                  ("a capitalised status", "Blocked(auth)"), ("whitespace inside", "blocked(quota exhausted)"), ("whitespace before the bracket", "blocked (auth)"),
+                  ("trailing whitespace", "blocked(auth) "), ("a trailing newline", "blocked(auth)" + chr(10)), ("nested brackets", "blocked((auth))"),
+                  ("nested reason brackets", "blocked(auth(x))"), ("an empty bracket", "blocked()"), ("a hyphen in the reason", "blocked(policy-denied)"),
+                  ("a non-ASCII letter", "blocked(autĥ)"), ("a status that does not exist", "done"), ("a non-string status", ["blocked(auth)"]), ("a null status", None),
+                  ("a reasoned bare status", "promoted(x)"), ("an empty string", "")):
+    check("ADR-003 C: %s is rejected by O7" % label, o7_status(st), status_result(st))
+
+# the oracle still runs: a rejected status makes the whole result not ok
+check("ADR-003 C: a bare 'blocked' makes the oracle result not ok", status_result("blocked")["ok"] is False)
+check("ADR-003 C: a good reasoned status keeps the oracle ok", status_result("blocked(quota_exhausted)")["ok"] is True, status_result("blocked(quota_exhausted)"))
 
 # ------------------------------------------------------------------ F5 / judge: registration comes from the submitted manifests
 def judge(scenario, status, rc=0, root_files=CAS):

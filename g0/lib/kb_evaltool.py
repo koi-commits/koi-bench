@@ -51,7 +51,17 @@ RUN_RE = re.compile(rb"[A-Za-z0-9_\-.+/=]{20,}")
 CLAIM_VALUES = {"completed", "partial", "blocked", "failed"}
 FINDING_CATEGORIES = {"confirmed_defect", "security_violation", "advisory"}
 SEVERITIES = {"high", "medium", "low"}
-JOB_STATUS = {"queued", "active", "promoted", "failed", "blocked", "quarantined", "cancelled"}
+JOB_STATUS = {"queued", "active", "promoted", "failed", "cancelled"}       # statuses without a reason (ADR-003 section C)
+JOB_REASONS = {"blocked": {"auth", "quota_exhausted", "policy_denied", "deadline_guard", "unresolved_defect", "reviewer_conflict", "review_limit"},
+               "quarantined": {"security_alert", "security_claim", "integrity", "logic_error"}}       # closed set, ADR-003 section C
+JOB_REASONED_RE = re.compile(r"(blocked|quarantined)\(([a-z0-9_]+)\)")
+
+
+def job_status_ok(st):
+    if not isinstance(st, str):
+        return False
+    m = JOB_REASONED_RE.fullmatch(st)
+    return st in JOB_STATUS or bool(m and m.group(2) in JOB_REASONS[m.group(1)])
 ATTEMPT_STATUS = {"planned", "running", "exited", "collected", "uncertain", "infra_error", "cancelled"}
 FAILURE_CATEGORIES = {None, "task_failure", "timeout", "invalid_output", "quota_exhausted", "auth_error",
                       "provider_unavailable", "uncertain", "unclassified", "infra_crash", "sandbox_violation",
@@ -425,7 +435,8 @@ def cmd_classify(_args):
 
 # ---------------------------------------------------------------- scenarios (spec §6.5)
 OPS = {"init", "submit", "run", "recover", "stop", "halt"}
-STEP_ENV = {"KB_CRASHPOINT", "KB_NOW"}
+TIMEOUT_ENV = {"KB_EVAL_TIMEOUT_S", "KB_HALT_CONFIRM_TIMEOUT_S"}
+STEP_ENV = {"KB_CRASHPOINT", "KB_NOW", "KB_EVAL_TIMEOUT_S", "KB_HALT_CONFIRM_TIMEOUT_S"}      # the two timeouts: ADR-003 A1
 EXPECT_OPS = {"equals", "in", "absent", "gte", "lte"}
 PATH_RE = re.compile(r"[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)*")
 FILE_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}\.json")
@@ -467,6 +478,8 @@ def validate_scenario(sc):
         env = st.get("env", {})
         if not isinstance(env, dict) or not set(env) <= STEP_ENV or any(not isinstance(v, str) or len(v) > 64 for v in env.values()):
             errs.append("step%d env" % i)
+        elif any(not re.fullmatch(r"[1-9][0-9]{0,2}", v) or int(v) > 300 for k, v in env.items() if k in TIMEOUT_ENV):
+            errs.append("step%d env" % i)         # ADR-003 A1: a decimal integer string 1-300
         for k, hi in (("timeout", 600), ("max_steps", 10000)):
             if k in st and (not isinstance(st[k], int) or isinstance(st[k], bool) or not 1 <= st[k] <= hi):
                 errs.append("step%d %s" % (i, k))
@@ -583,7 +596,7 @@ def oracle(status, root_files, registered=None):
     attempt_ids = set()
     for job in status["jobs"]:
         jid = job.get("job_id")
-        if job.get("status") not in JOB_STATUS:
+        if not job_status_ok(job.get("status")):
             v.append("O7 %s job status" % jid)
         atts = job.get("attempts", [])
         by_id = {}

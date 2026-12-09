@@ -1,0 +1,77 @@
+{
+ "schema_version": "0.1",
+ "scenario_id": "R06-security-disposition-quarantined",
+ "spec_refs": [
+  "ADR-002 B3",
+  "§4.5"
+ ],
+ "fake_supervisor": {
+  "default": {
+   "outcome": "exit_ok",
+   "artifact": {
+    "out.txt": "hello\n",
+    ".kb/findings.json": "{\"schema_version\": \"0.1\", \"findings\": [{\"id\": \"F-001\", \"claimed_category\": \"confirmed_defect\", \"severity\": \"high\", \"summary\": \"synthetic defect\", \"spec_ref\": \"\\u00a75.7\", \"evidence_scenario\": \"evidence/s1.json\", \"reproduction\": \"synthetic\"}]}"
+   }
+  }
+ },
+ "fake_evaluator": {
+  "default": "pass",
+  "rules": [
+   {
+    "cmd": "confirm-findings",
+    "behavior": "quarantine"
+   }
+  ]
+ },
+ "files": {
+  "m1.json": {
+   "schema_version": "0.1",
+   "job_id": "job-000001",
+   "evaluator_id": "synthetic-python-v1",
+   "request_key": "request-000001",
+   "mode": "engineering",
+   "roles": {
+    "builder": "codex",
+    "reviewer": "claude"
+   },
+   "limits": {
+    "timeout_seconds": 1800,
+    "max_attempts_per_stage": 2,
+    "max_review_rounds": 2,
+    "max_artifact_bytes": 52428800
+   }
+  }
+ },
+ "steps": [
+  {
+   "op": "init",
+   "expect_exit": 0
+  },
+  {
+   "op": "submit",
+   "manifest": "m1.json",
+   "expect_exit": 0
+  },
+  {
+   "op": "run",
+   "expect_exit": 0,
+   "env": {
+    "KB_EVAL_TIMEOUT_S": "5",
+    "KB_HALT_CONFIRM_TIMEOUT_S": "5"
+   }
+  }
+ ],
+ "expect": [
+  {
+   "after_step": 2,
+   "path": "jobs.0.status",
+   "equals": "quarantined(security_claim)"
+  },
+  {
+   "after_step": 2,
+   "path": "jobs.0.promotions.length",
+   "equals": 0
+  }
+ ],
+ "oracle": true
+}
