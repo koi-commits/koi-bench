@@ -86,10 +86,26 @@ def jload(path, default=None):
             raw = f.read()
     except FileNotFoundError:
         return default
+    except OSError as e:
+        raise Stop("%s cannot be read (%s)" % (path, e))
     try:
-        return json.loads(raw, object_pairs_hook=_no_dup, parse_constant=_no_const)
+        return json.loads(raw, object_pairs_hook=_no_dup, parse_constant=_no_const, parse_float=_finite_float)
     except ValueError as e:
         raise Stop("%s is corrupt or not strict JSON (%s)" % (path, e))
+
+
+def jload_obj(path, default):
+    """For state and record files: a missing file is the default; a file that exists must hold a JSON object. null, a list, a
+    string or a number is corrupt (Stop), never read as an empty state. It must also carry every key of the default, so a
+    state such as {} is refused instead of crashing the caller later."""
+    obj = jload(path, None)
+    if obj is None and not os.path.exists(path):
+        return default
+    if not isinstance(obj, dict):
+        raise Stop("%s must hold a JSON object" % path)
+    if set(default) - set(obj):
+        raise Stop("%s lacks required keys: %s" % (path, ", ".join(sorted(set(default) - set(obj)))))
+    return obj
 
 
 def sup(*args, stdin_path=None):
@@ -148,9 +164,9 @@ def gate(tier, provider=None, timeout=0, large=False):
         raise Stop("HALT present")
     if os.path.exists(KB + "/STOP"):
         raise Stop("STOP present (drain)")
-    if (jload(KB + "/reports/g0-status.json") or {}).get("status") != "G0_PASS":
+    if jload_obj(KB + "/reports/g0-status.json", {}).get("status") != "G0_PASS":
         raise Stop("G0 has not passed")
-    auth = jload(KB + "/authorization.json") or {}
+    auth = jload_obj(KB + "/authorization.json", {})
     if auth.get("tiers", {}).get(tier) is not True:
         raise Stop("authorization tier '%s' not granted" % tier)
     approval = auth.get("approval") or {}
@@ -164,7 +180,7 @@ def gate(tier, provider=None, timeout=0, large=False):
     if st.free < MIN_FREE_BYTES:
         raise Stop("less than %d GB free disk" % (MIN_FREE_BYTES >> 30))
     if provider:
-        g0_disabled = (jload(KB + "/reports/g0-status.json") or {}).get("disabled_providers", [])
+        g0_disabled = jload_obj(KB + "/reports/g0-status.json", {}).get("disabled_providers", [])
         if provider in auth.get("disabled_providers", []) or provider in g0_disabled:
             raise Stop("provider %s disabled by G0 result or koi" % provider)
         exp = effective_deadline(provider)
@@ -227,7 +243,7 @@ def strict_jload(path, floats=True):
     try:
         with open(path, "rb") as f:
             return json.loads(f.read(), object_pairs_hook=_no_dup, parse_constant=_no_const,
-                              **({} if floats else {"parse_float": _no_float}))
+                              parse_float=_finite_float if floats else _no_float)
     except (OSError, ValueError):
         return None
 
@@ -291,7 +307,7 @@ def devset_errors():
     except OSError:
         return ["pilot requires a frozen Development Set (run g2 first)"]
     try:
-        devset = json.loads(body, object_pairs_hook=_no_dup, parse_constant=_no_const)
+        devset = json.loads(body, object_pairs_hook=_no_dup, parse_constant=_no_const, parse_float=_finite_float)
     except ValueError:
         return ["Development Set changed after freezing (unreadable)"]
     if sha_hex(body) != frozen_hash or not isinstance(devset, dict) or devset.get("frozen") is not True:
@@ -305,7 +321,7 @@ def devset_errors():
 def auth_state(tier):
     """(approved and unchanged since approval, policy_hash). Same rules as gate(), without raising."""
     try:
-        auth = jload(KB + "/authorization.json") or {}
+        auth = jload_obj(KB + "/authorization.json", {})
         current = compute_policy_hash(KB + "/authorization.json")
     except (ValueError, OSError, Stop):
         return False, None
@@ -356,7 +372,7 @@ def relay_gate_eval(skip_devset=False):
     if skip_devset:
         del common["devset_frozen_and_selftested"]
     try:
-        auth = jload(KB + "/authorization.json") or {}
+        auth = jload_obj(KB + "/authorization.json", {})
     except Stop:
         auth = {}
     c4 = g0.get("condition4") if isinstance(g0.get("condition4"), dict) else {}
@@ -690,7 +706,7 @@ def suite_ok(suite_dir, rep):
 
 
 def g1():
-    state = jload(RELAY + "/g1-state.json") or {"done": {}}
+    state = jload_obj(RELAY + "/g1-state.json", {"done": {}})
     os.makedirs(RELAY, mode=0o700, exist_ok=True)
     try:
         os.remove(KB + "/reports/g1-gate.json")          # an old G1_PASS must not outlive the start of a new run
@@ -962,7 +978,7 @@ def g2():
     if bad or pre["status"] != "RELAY_PASS":
         raise Stop("G2 requires the relay conditions: %s" % (", ".join(bad) or "no provider cleared"))
     os.makedirs(RELAY, mode=0o700, exist_ok=True)
-    state = jload(RELAY + "/g2-state.json") or {"tasks": {}, "authored": {}}
+    state = jload_obj(RELAY + "/g2-state.json", {"tasks": {}, "authored": {}})
     text = ("在 tasks/<task_id>/ 下编写 3 个 §8.3 格式的 Development Set 任务包（结构孪生，禁止使用真实私有数据）。"
             "每个任务必须附参考正确解与至少一个错误解。")
     for adapter, role in (("claude", "claude-code"), ("codex", "codex")):
@@ -1158,6 +1174,13 @@ def _no_const(c):
     raise ValueError("non-standard number")
 
 
+def _finite_float(s):
+    v = float(s)
+    if not math.isfinite(v):                  # 1e999 is lexically a valid JSON number but parses to Infinity
+        raise ValueError("non-finite number " + s)
+    return v
+
+
 def _no_float(s):
     raise ValueError("float not allowed")
 
@@ -1178,7 +1201,7 @@ def main(argv):
         elif cmd == "relay-gate":
             relay_gate()
         elif cmd == "report":
-            st = jload(RELAY + "/g1-state.json") or {"done": {}}
+            st = jload_obj(RELAY + "/g1-state.json", {"done": {}})
             g1_report(st, frozen_for_state(st))
             pilot_report()
         elif cmd == "policy-hash" and len(argv) == 2:
