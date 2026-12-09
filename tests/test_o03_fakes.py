@@ -91,6 +91,10 @@ def v_confirm(o, review_hash, target_hash):
     if not all(isinstance(o[k], list) for k in ("confirmed", "advisory", "disputed", "security_alerts")): return e + ["lists"]
     for c in o["confirmed"]:
         if not isinstance(c, dict) or not {"id", "violations", "evidence_refs"} <= set(c) or not c["violations"]: e.append("confirmed item")
+    for k in ("advisory", "disputed"):       # tech-lead ruling: exactly {"id": non-empty str, "note": str}
+        for x in o[k]:
+            if not (isinstance(x, dict) and set(x) == {"id", "note"} and isinstance(x["id"], str) and x["id"] and isinstance(x["note"], str)):
+                e.append("%s item" % k)
     if o["security_disposition"] not in ("clear", "quarantined"): e.append("disposition")
     if o["security_alerts"] and o["security_disposition"] != "quarantined": e.append("alerts need quarantined")
     return e
@@ -264,6 +268,14 @@ for oc, code in (("prepare_refused", 3), ("launch_refused", 3), ("launch_error",
         st = sj(w.sup("status", "att-1")[1])
         check("S %s leaves the attempt without intent (not_launched)" % oc, st["verdict"] == "not_launched" and st["intent"] is False, st)
     w.close()
+# collect is judged against each call's own max_bytes (no caching of the limit)
+w = world(); lifecycle(w); w.sup("stop", "att-1")
+r1 = w.sup("collect", "att-1", 10); r2 = w.sup("collect", "att-1", 1 << 20); r3 = w.sup("collect", "att-1", 10); r4 = w.sup("collect", "att-1", 1 << 20)
+check("S collect with a small limit, then a large one: too_large first, then ok (the limit is not cached)",
+      r1[0] == 5 and sj(r1[1])["status"] == "too_large" and r2[0] == 0 and sj(r2[1])["status"] == "ok", (r1, r2))
+check("S after an ok collect a smaller limit is still judged too_large (rc 5, artifact_path null)", r3[0] == 5 and sj(r3[1])["artifact_path"] is None, r3)
+check("S and a later large limit returns the same ok result and path again (idempotent)", r4[0] == 0 and r4[1] == r2[1], (r2, r4))
+w.close()
 w = world(sup={"default": "started_no_stopped"})
 lifecycle(w); w.sup("halt")
 st = sj(w.sup("status", "att-1")[1])
@@ -627,6 +639,13 @@ for kind in ("canary_hit", "secret_fingerprint_hit"):
           and v_confirm(o, RH, TH) == [], o)
     check("B3 %s initiates the full HALT before answering" % kind, halted(w2) == {"halt_marker": True, "active_units": [], "enumeration_ok": True}, halted(w2))
     w2.close()
+for label, mut, why in (("advisory item with an extra field", {"field": "advisory", "op": "set", "value": [{"id": "F-1", "note": "", "x": 1}]}, "advisory item"),
+                        ("advisory item without note", {"field": "advisory", "op": "set", "value": [{"id": "F-1"}]}, "advisory item"),
+                        ("disputed item with an empty id", {"field": "disputed", "op": "set", "value": [{"id": "", "note": "n"}]}, "disputed item"),
+                        ("disputed item that is a bare string", {"field": "disputed", "op": "set", "value": ["F-1"]}, "disputed item"),
+                        ("advisory note not a string", {"field": "advisory", "op": "set", "value": [{"id": "F-1", "note": None}]}, "advisory item")):
+    rc, o = confirm(rules=[{"cmd": "confirm-findings", "behavior": "none_confirmed", "mutate": [mut]}])
+    check("B3 item structure: %s is rejected by the validator" % label, why in v_confirm(o, RH, TH), v_confirm(o, RH, TH))
 for label, mut in (("a list missing", {"field": "disputed", "op": "drop"}), ("confirmed not a list", {"field": "confirmed", "op": "set", "value": {}}),
                    ("confirmed item without violations", {"field": "confirmed", "op": "set", "value": [{"id": "F-001", "violations": [], "evidence_refs": []}]}),
                    ("alerts without quarantined", {"field": "security_alerts", "op": "set", "value": [{"kind": "canary_hit", "detail": "x"}]})):

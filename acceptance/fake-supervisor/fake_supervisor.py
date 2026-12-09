@@ -380,12 +380,6 @@ def cmd_collect(d, aid, max_bytes):
     v = view(a)
     if a is None or not a.get("launched") or v["verdict"] == "running" or not v["clean"] or a["plan"]["collect"] == "refuse":
         die(4, "attempt not stopped cleanly; refusing to collect")
-    done = a.get("collect_result")
-    if done is not None:                                   # idempotent: same result and same snapshot on repeat
-        emit(done)
-        if done["status"] != "ok":
-            die(5, done["status"])
-        return
     plan = a["plan"]
     kind = plan["collect"]
     if kind == "error":
@@ -400,18 +394,15 @@ def cmd_collect(d, aid, max_bytes):
         art = dict(DEFAULT_ARTIFACT if art is None else art)
         art.setdefault(".kb/claim.json", "{not json")
     data = synth_tar(art)
-    if kind == "too_large" or len(data) > int(max_bytes):
-        res = {"status": "too_large", "bytes": len(data), "sha256": None, "rejected_count": 0, "artifact_path": None}
-        a["collect_result"], a["collect_done"] = res, True
-        save_attempt(d, a)
-        emit(res)
+    if kind == "too_large" or len(data) > int(max_bytes):      # judged against THIS call's limit, never cached
+        emit({"status": "too_large", "bytes": len(data), "sha256": None, "rejected_count": 0, "artifact_path": None})
         die(5, "too_large")
     path = os.path.join(d, "artifacts", aid + ".tar")
-    with open(path, "wb") as f:
+    with open(path, "wb") as f:                                # same attempt, same bytes: idempotent success
         f.write(data)
     res = {"status": "ok", "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
            "rejected_count": int(plan.get("rejected_count", 2)) if kind == "rejected" else 0, "artifact_path": os.path.abspath(path)}
-    a["collect_result"], a["collect_done"] = res, True
+    a["collect_done"] = True
     save_attempt(d, a)
     emit(res)
 
@@ -433,6 +424,8 @@ def cmd_halt(d, script):
 
 
 def cmd_halt_status(d):
+    # A2 "read-only" means it changes no system state. The call log (like every other call's) is observation data of
+    # the fake world, so writing it is fine.
     h = halt_state(d)
     units = running_units(d)
     if h["marker"] and h["mode"] in ("units_active", "enum_fail") and not units:

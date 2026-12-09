@@ -324,7 +324,7 @@ def findings_of(meta):
     except ValueError:
         return "malformed", []
     ok = (isinstance(f, dict) and set(f) == {"schema_version", "findings"} and f["schema_version"] == "0.1"
-          and isinstance(f["findings"], list) and all(isinstance(i, dict) and isinstance(i.get("id"), str) for i in f["findings"]))
+          and isinstance(f["findings"], list) and all(isinstance(i, dict) and isinstance(i.get("id"), str) and i["id"] for i in f["findings"]))
     return ("valid", f["findings"]) if ok else ("malformed", [])
 
 
