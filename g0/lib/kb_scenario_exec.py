@@ -3,8 +3,8 @@
 
 It only runs a fixed set of `kb` CLI operations (spec §6.1) against /work/orch/kb.py and prints one
 JSON record per step. It never decides pass/fail: the outer kb-evaltool scenario-judge does that.
-Layout prepared by kb-relay: /work/orch (orchestrator under test), /work/suite (fake supervisor etc.),
-/work/scenario.json, /work/files/<name>.json, /work/fake_script.json. State root: /work/root.
+Layout prepared by kb-relay: /work/orch (orchestrator under test), /work/suite (fake supervisor, fake evaluator),
+/work/scenario.json, /work/files/<name>.json, /work/fake_script.json, /work/fake_eval_script.json. State root: /work/root.
 """
 import json
 import os
@@ -39,7 +39,8 @@ def main():
     base = {"PATH": "/usr/bin:/bin", "HOME": W, "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1",
             "KB_SUPERVISOR": os.path.join(W, "suite", "fake-supervisor", "fake_supervisor.py"),
             "KB_FAKE_SCRIPT": os.path.join(W, "fake_script.json"),
-            "KB_MOCK_AGENT_DIR": os.path.join(W, "suite", "mock-agent")}
+            "KB_EVALUATOR": os.path.join(W, "suite", "fake-evaluator", "fake_evaluator.py"),
+            "KB_FAKE_EVAL_SCRIPT": os.path.join(W, "fake_eval_script.json")}
     for i, st in enumerate(sc.get("steps", [])):
         op = st.get("op")
         env = dict(base)
