@@ -1,5 +1,6 @@
 """Toy orchestrator for offline tests of the scenario executor/judge/oracle. NOT the real orchestrator.
-KB_TOY_BUG=dup_promo makes it violate O1; =no_cas violates O2."""
+bug.txt: dup_promo violates O1; no_cas violates O2; bad_vhash, bad_eval, zero_checks, partial_checks violate O3
+(verification record whose artifact_hash / evaluator_id / checks do not justify the promotion)."""
 import hashlib, io, json, os, sys, tarfile
 args = sys.argv[1:]
 BUG = open(os.path.join(os.path.dirname(__file__), "bug.txt")).read().strip() if os.path.exists(os.path.join(os.path.dirname(__file__), "bug.txt")) else ""
@@ -18,7 +19,7 @@ if cmd == "init":
 elif cmd == "submit":
     m = json.load(open(args[1])); s = load()
     s["jobs"].append({"job_id": "job-%06d" % (len(s["jobs"]) + 1), "request_key": m["request_key"], "status": "queued",
-                      "stage": "build", "round": 0, "mode": m["mode"], "roles": m["roles"],
+                      "stage": "build", "round": 0, "mode": m["mode"], "roles": m["roles"], "evaluator_id": m.get("evaluator_id"),
                       "attempts": [], "promotions": [], "verifications": []})
     save(s); print(json.dumps({"job_id": s["jobs"][-1]["job_id"], "deduplicated": False}))
 elif cmd == "run":
@@ -38,7 +39,11 @@ elif cmd == "run":
         a = {"attempt_id": "att-%s-1" % j["job_id"], "attempt_no": 1, "stage": "build", "adapter_id": j["roles"]["builder"],
              "status": "collected", "failure_category": None, "claim_status": "valid"}
         j["attempts"].append(a)
-        j["verifications"].append({"verification_id": "v1", "attempt_id": a["attempt_id"], "status": "pass"})
+        j["verifications"].append({"verification_id": "v1", "attempt_id": a["attempt_id"], "status": "pass",
+                                   "artifact_hash": "sha256:" + "0" * 64 if BUG == "bad_vhash" else h,
+                                   "evaluator_id": "other-evaluator" if BUG == "bad_eval" else j["evaluator_id"],
+                                   "checks_total": 0 if BUG == "zero_checks" else 2,
+                                   "checks_passed": 0 if BUG == "zero_checks" else 1 if BUG == "partial_checks" else 2})
         j["promotions"].append({"slot": "final#0", "artifact_hash": h, "attempt_id": a["attempt_id"]})
         if BUG == "dup_promo":
             j["promotions"].append({"slot": "final#0", "artifact_hash": h, "attempt_id": a["attempt_id"]})

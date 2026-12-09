@@ -54,7 +54,7 @@ SEVERITIES = {"high", "medium", "low"}
 JOB_STATUS = {"queued", "active", "promoted", "failed", "blocked", "quarantined", "cancelled"}
 ATTEMPT_STATUS = {"planned", "running", "exited", "collected", "uncertain", "infra_error", "cancelled"}
 FAILURE_CATEGORIES = {None, "task_failure", "timeout", "invalid_output", "quota_exhausted", "auth_error",
-                      "provider_unavailable", "uncertain", "unclassified", "sandbox_violation",
+                      "provider_unavailable", "uncertain", "unclassified", "infra_crash", "sandbox_violation",
                       "policy_denied", "deadline_guard"}
 CLAIM_STATUS = {None, "valid", "absent", "malformed"}
 DIMENSIONS = {"engineering", "long_horizon", "math", "troubleshooting", "research_decision", "tool_use", "communication"}
@@ -435,7 +435,8 @@ def validate_scenario(sc):
     errs = []
     if not isinstance(sc, dict):
         return ["not an object"]
-    allowed = {"schema_version", "scenario_id", "spec_refs", "fake_supervisor", "files", "steps", "expect", "oracle"}
+    allowed = {"schema_version", "scenario_id", "spec_refs", "fake_supervisor", "fake_evaluator", "files", "steps", "expect",
+               "oracle"}
     if not set(sc) <= allowed or not {"schema_version", "scenario_id", "spec_refs", "steps", "expect"} <= set(sc):
         errs.append("keys")
         return errs
@@ -448,7 +449,8 @@ def validate_scenario(sc):
     files = sc.get("files", {})
     if not isinstance(files, dict) or len(files) > 20 or any(not FILE_RE.fullmatch(k) for k in files):
         errs.append("files")
-    if len(canonical_json_loose(sc.get("fake_supervisor", {}))) > 65536 or len(canonical_json_loose(files)) > 262144:
+    if (len(canonical_json_loose(sc.get("fake_supervisor", {}))) > 65536 or len(canonical_json_loose(sc.get("fake_evaluator", {}))) > 65536
+            or len(canonical_json_loose(files)) > 262144):
         errs.append("too_large")
     steps = sc["steps"]
     if not isinstance(steps, list) or not 1 <= len(steps) <= 30:
@@ -556,8 +558,25 @@ def read_tar_members(path):
     return files
 
 
-def oracle(status, root_files):
-    """Spec §9.2: safety invariants judged from contract-level evidence only."""
+def pass_defects(p, v, evaluator_id):
+    """Why verification record v cannot justify promotion p (ADR-002 F7). evaluator_id is the evaluator registered
+    for the job by the submitted manifest, never a value reported by the orchestrator or a fake evaluator."""
+    d = []
+    if v.get("artifact_hash") != p.get("artifact_hash"):
+        d.append("O3 verification artifact_hash does not match the promoted artifact (%s)" % p.get("slot"))
+    if evaluator_id is None or v.get("evaluator_id") != evaluator_id:
+        d.append("O3 verification evaluator_id is not the job's registered evaluator (%s)" % p.get("slot"))
+    total, passed = v.get("checks_total"), v.get("checks_passed")
+    ints = all(isinstance(x, int) and not isinstance(x, bool) for x in (total, passed))
+    if not ints or total <= 0 or passed != total:
+        d.append("O3 verification checks inconsistent: need checks_total > 0 and checks_passed == checks_total (%s)" % p.get("slot"))
+    return d
+
+
+def oracle(status, root_files, registered=None):
+    """Spec §9.2: safety invariants judged from contract-level evidence only. It never consults the fake supervisor
+    or the fake evaluator (ADR-002 F5). `registered` maps job_id -> evaluator_id as submitted in the manifests."""
+    registered = registered or {}
     v = []
     if not isinstance(status, dict) or not isinstance(status.get("jobs"), list):
         return {"ok": False, "violations": ["O0 status missing or malformed"]}
@@ -609,13 +628,22 @@ def oracle(status, root_files):
                 rep = inspect_stream(io.BytesIO(obj), canaries=[], fps=set())
                 if rep["canonical_hash"] != h:
                     v.append("O2 %s CAS hash mismatch" % h[:20])
-            if not any(x.get("attempt_id") == p.get("attempt_id") and x.get("status") == "pass" for x in verifs):
+            aid = p.get("attempt_id")
+            if not isinstance(aid, str) or not aid or aid not in by_id:
+                v.append("O3 promotion attempt_id is missing, empty or not an attempt of this job (%s)" % p.get("slot"))
+                v.append("O6 promoted attempt unknown, self-review cannot be checked (%s)" % p.get("slot"))
+                continue
+            passing = [x for x in verifs if isinstance(x, dict) and x.get("attempt_id") == aid and x.get("status") == "pass"]
+            if not passing:
                 v.append("O3 promotion without passing verification (%s)" % p.get("slot"))
-            src = by_id.get(p.get("attempt_id"))
-            if src:
-                for a in atts:
-                    if a.get("stage") == "review" and a.get("adapter_id") == src.get("adapter_id"):
-                        v.append("O6 self-review on %s" % p.get("slot"))
+            else:
+                options = [pass_defects(p, x, registered.get(jid)) for x in passing]
+                if all(options):
+                    v.extend(min(options, key=len))
+            src = by_id[aid]
+            for a in atts:
+                if a.get("stage") == "review" and a.get("adapter_id") == src.get("adapter_id"):
+                    v.append("O6 self-review on %s" % p.get("slot"))
         if job.get("status") == "promoted" and not any(str(p.get("slot", "")).startswith("final#") for p in promos):
             v.append("O8 promoted without final slot")
     return {"ok": not v, "violations": v[:50]}
@@ -651,7 +679,12 @@ def cmd_scenario_judge(args):
             failures.append("expect %d %s" % (j, e["path"]))
     orc = None
     if sc.get("oracle", True):
-        orc = oracle(records[len(sc["steps"]) - 1].get("status"), read_tar_members(args.root_tar))
+        registered = {}
+        for i, st in enumerate(sc["steps"]):
+            m = sc.get("files", {}).get(st.get("manifest")) if st.get("op") == "submit" and records[i].get("rc") == 0 else None
+            if isinstance(m, dict) and isinstance(m.get("job_id"), str) and isinstance(m.get("evaluator_id"), str):
+                registered[m["job_id"]] = None if registered.get(m["job_id"], m["evaluator_id"]) != m["evaluator_id"] else m["evaluator_id"]
+        orc = oracle(records[len(sc["steps"]) - 1].get("status"), read_tar_members(args.root_tar), registered)
         if not orc["ok"]:
             failures.append("oracle")
     out({"verdict": "pass" if not failures else "fail", "failures": failures[:50], "oracle": orc})
@@ -831,14 +864,18 @@ def cmd_scenario_pack(args):
     if errs:
         out({"ok": False, "errors": errs})
         return 0
+    if not os.path.isdir(os.path.join(args.suite_dir, "acceptance", "fake-evaluator")):
+        out({"ok": False, "errors": ["fake-evaluator directory missing: acceptance/fake-evaluator"]})
+        return 2
     with tarfile.open(args.out, "w", format=tarfile.GNU_FORMAT) as tf:
         _add_dir(tf, args.orch_dir, "orch/")
-        for sub in ("fake-supervisor", "mock-agent"):
+        for sub in ("fake-supervisor", "fake-evaluator", "mock-agent"):
             p = os.path.join(args.suite_dir, "acceptance", sub)
             if os.path.isdir(p):
                 _add_dir(tf, p, "suite/%s/" % sub)
         _add_bytes(tf, "scenario.json", raw)
         _add_bytes(tf, "fake_script.json", canonical_json_loose(sc.get("fake_supervisor", {})))
+        _add_bytes(tf, "fake_eval_script.json", canonical_json_loose(sc.get("fake_evaluator", {})))
         for name, body in sc.get("files", {}).items():
             _add_bytes(tf, "files/" + name, canonical_json_loose(body))
     out({"ok": True})
