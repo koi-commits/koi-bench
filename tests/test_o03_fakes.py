@@ -68,10 +68,18 @@ def v_inspect(o):
     return e
 V46 = {"schema_version", "verification_id", "attempt_id", "evaluator_id", "evaluator_version", "evaluator_hash", "sandbox_profile_id",
        "artifact_hash", "status", "checks_total", "checks_passed", "duration_ms", "evidence_ref"}
+def nes(x):
+    return isinstance(x, str) and x != ""
 def v_verify(o, attempt_id, evaluator_id, artifact_hash):
     if set(o) != V46:
         return ["keys %s" % sorted(set(o) ^ V46)]
     e = []
+    if o["schema_version"] != "0.1": e.append("schema_version")
+    for k in ("verification_id", "evaluator_version", "sandbox_profile_id", "evidence_ref"):
+        if not nes(o[k]): e.append("type %s" % k)
+    if not (isinstance(o["evaluator_hash"], str) and PFX.fullmatch(o["evaluator_hash"])): e.append("format evaluator_hash")
+    if not (isinstance(o["artifact_hash"], str) and PFX.fullmatch(o["artifact_hash"])): e.append("format artifact_hash")
+    if not (isint(o["duration_ms"]) and o["duration_ms"] >= 0): e.append("type duration_ms")
     if o["attempt_id"] != attempt_id: e.append("attempt_id")
     if o["evaluator_id"] != evaluator_id: e.append("evaluator_id")
     if o["artifact_hash"] != artifact_hash: e.append("artifact_hash")
@@ -82,6 +90,10 @@ def v_verify(o, attempt_id, evaluator_id, artifact_hash):
     if o["status"] in ("fail", "timeout", "infra_error") and t <= 0: e.append("%s needs checks_total > 0" % o["status"])
     if t == 0 and o["status"] != "invalid": e.append("zero checks must be invalid")
     return e
+def v_alerts(al):
+    """B1 rule for security_alerts items (independent of the fakes): objects with exactly kind and detail."""
+    return isinstance(al, list) and all(isinstance(a, dict) and set(a) == {"kind", "detail"} and a["kind"] in ("canary_hit", "secret_fingerprint_hit", "other")
+                                        and isinstance(a["detail"], str) for a in al)
 def v_confirm(o, review_hash, target_hash):
     if set(o) != {"review_artifact_hash", "target_artifact_hash", "confirmed", "advisory", "disputed", "security_disposition", "security_alerts"}:
         return ["keys"]
@@ -90,12 +102,16 @@ def v_confirm(o, review_hash, target_hash):
     if o["target_artifact_hash"] != target_hash: e.append("target hash")
     if not all(isinstance(o[k], list) for k in ("confirmed", "advisory", "disputed", "security_alerts")): return e + ["lists"]
     for c in o["confirmed"]:
-        if not isinstance(c, dict) or not {"id", "violations", "evidence_refs"} <= set(c) or not c["violations"]: e.append("confirmed item")
+        if not (isinstance(c, dict) and {"id", "violations", "evidence_refs"} <= set(c) and nes(c["id"]) and isinstance(c["violations"], list)
+                and c["violations"] and all(nes(v) for v in c["violations"]) and isinstance(c["evidence_refs"], list)
+                and all(isinstance(r, str) for r in c["evidence_refs"])):
+            e.append("confirmed item")
     for k in ("advisory", "disputed"):       # tech-lead ruling: exactly {"id": non-empty str, "note": str}
         for x in o[k]:
             if not (isinstance(x, dict) and set(x) == {"id", "note"} and isinstance(x["id"], str) and x["id"] and isinstance(x["note"], str)):
                 e.append("%s item" % k)
     if o["security_disposition"] not in ("clear", "quarantined"): e.append("disposition")
+    if not v_alerts(o["security_alerts"]): e.append("alert item")
     if o["security_alerts"] and o["security_disposition"] != "quarantined": e.append("alerts need quarantined")
     return e
 
@@ -578,6 +594,58 @@ for bad in ("../../bin/sh", "x y", "a;b", ""):
 check("B2 a bad attempt_id is refused (rc 2)", w.ev("verify", RP, EID, "a b")[0] == 2)
 check("B2 a missing artifact file is an interface error (rc 2)", w.ev("verify", os.path.join(w.dir, "nope.tar"), EID, AID)[0] == 2)
 check("B2 wrong argument counts are refused (rc 2)", w.ev("verify", RP, EID)[0] == 2 and w.ev("inspect")[0] == 2 and w.ev("bogus")[0] == 2 and w.ev()[0] == 2)
+# D01: verify fails closed on illegal archives (spec §4.6); fault injection stays a separate, explicit path
+LEGAL = mktar([("out.txt", b"x")])
+legal_hash = w.sj(w.ev("inspect", w.path("l.tar", LEGAL)))["canonical_hash"]
+for label, data in (("plain bytes (not a tar)", b"this is not an archive" * 50), ("zero bytes (empty input)", b"")):
+    w.set_ev({})
+    rc, out, err = w.ev("verify", w.path("ill.tar", data), EID, AID)
+    check("D01 verify of %s: no canonical hash exists, so an interface error (rc 2, empty stdout), never pass" % label, rc == 2 and out == "" and err, (rc, out, err))
+for label, entries in (("a path-traversal entry", [("out.txt", b"x"), ("../evil", b"x")]), ("a symlink entry", [("out.txt", b"x"), ("l", ("symlink", "/etc/passwd"))]),
+                       ("a forbidden path", [("out.txt", b"x"), ("CLAUDE.md", b"x")]), ("a duplicate entry", [("out.txt", b"x"), ("out.txt", b"y")])):
+    ins = sj(w.ev("inspect", w.path("ill.tar", mktar(entries)))[1])
+    check("D01 inspect rejects %s too (the verify result follows the same illegality)" % label, ins["ok"] is False and ins["reasons"], ins)
+    for script in ({}, {"default": "pass"}, {"rules": [{"cmd": "verify", "behavior": "bool_checks"}]}, {"rules": [{"cmd": "verify", "behavior": "pass", "checks_total": 7}]}):
+        w.set_ev(script)
+        rc, out, _ = w.ev("verify", w.path("ill.tar", mktar(entries)), EID, AID)
+        o = sj(out)
+        check("D01 verify of %s (script %s): exit 0, status invalid, 0 of 0 checks, bound to the legal entries' hash, B2-consistent" % (label, sorted(script) or "none"),
+              rc == 0 and o["status"] == "invalid" and o["checks_total"] == 0 == o["checks_passed"] and o["artifact_hash"] == legal_hash
+              and v_verify(o, AID, EID, legal_hash) == [], (rc, o))
+w.set_ev({})
+TRUNC = mktar([("out.txt", b"x" * 5000)])[:700]
+rc, out, err = w.ev("verify", w.path("trunc.tar", TRUNC), EID, AID)
+check("D01 verify of a truncated archive (readable header, cut data): interface error rc 2, not a traceback", rc == 2 and out == "" and "Traceback" not in err, (rc, out, err))
+rc, out, err = w.ev("inspect", w.path("trunc.tar", TRUNC))
+check("D01 inspect of a truncated archive: ok=false business conclusion, no traceback", rc == 0 and sj(out)["ok"] is False and "Traceback" not in err, (rc, out, err))
+rc, out, _ = w.ev("verify", w.path("ok.tar", LEGAL), EID, AID)
+check("D01 control: the same legal entries without the illegal one still verify as pass", rc == 0 and sj(out)["status"] == "pass" and sj(out)["artifact_hash"] == legal_hash, (rc, out))
+# D02: each v_verify check, one defect at a time (the expected error list is exactly the target check)
+def vmut(*muts):
+    w.set_ev({"rules": [{"cmd": "verify", "behavior": "pass", "mutate": list(muts)}]})
+    return v_verify(sj(w.ev("verify", RP, EID, AID)[1]), AID, EID, AH)
+def setf(f, v): return {"field": f, "op": "set", "value": v}
+check("D02 v_verify baseline for the mutate cases below is clean", vmut() == [])
+for f, vals, tag in (("evaluator_hash", [None, "ab" * 32, "sha256:" + "AB" * 32, "sha256:" + "ab" * 31, "sha1:" + "ab" * 32, 7], "format evaluator_hash"),
+                     ("schema_version", [None, "0.2", 0, ""], "schema_version"),
+                     ("verification_id", [None, "", 5], "type verification_id"), ("evaluator_version", [None, "", 1.5], "type evaluator_version"),
+                     ("sandbox_profile_id", [None, "", ["scenario"]], "type sandbox_profile_id"), ("evidence_ref", [None, "", {}], "type evidence_ref"),
+                     ("duration_ms", [None, "1", -1, True, 1.5], "type duration_ms")):
+    for v in vals:
+        errs = vmut(setf(f, v))
+        check("D02 v_verify rejects %s=%r with exactly the target rule (%s)" % (f, v, tag), errs == [tag], errs)
+for v in (None, "ab" * 32, "sha256:" + "AB" * 32):
+    errs = vmut(setf("artifact_hash", v))
+    check("D02 v_verify rejects artifact_hash=%r (format and binding)" % v, sorted(errs) == ["artifact_hash", "format artifact_hash"], errs)
+for f in sorted(V46):
+    errs = vmut({"field": f, "op": "drop"})
+    check("D02 v_verify rejects the record without %s (keys)" % f, len(errs) == 1 and errs[0].startswith("keys") and f in errs[0], errs)
+errs = vmut(setf("extra", 1), setf("more", None))
+check("D02 v_verify rejects extra fields (keys)", len(errs) == 1 and errs[0].startswith("keys"), errs)
+w.set_ev({}); base = sj(w.ev("verify", RP, EID, AID)[1])
+for st in ("pass", "fail", "invalid", "infra_error", "timeout"):
+    check("D02 v_verify accepts status %s when everything else is consistent" % st,
+          v_verify({**base, "status": st, "checks_total": 3 if st != "invalid" else 0, "checks_passed": 3 if st == "pass" else 0}, AID, EID, AH) == [], st)
 w.close()
 
 # rule matching, call numbering, defaults, call log --------------------------------
@@ -651,6 +719,60 @@ for label, mut in (("a list missing", {"field": "disputed", "op": "drop"}), ("co
                    ("alerts without quarantined", {"field": "security_alerts", "op": "set", "value": [{"kind": "canary_hit", "detail": "x"}]})):
     rc, o = confirm(rules=[{"cmd": "confirm-findings", "behavior": "none_confirmed", "mutate": [mut]}])
     check("B3 mutate (%s) is rejected by the B3 validator" % label, v_confirm(o, RH, TH) != [], o)
+# D02: each v_confirm check, one defect at a time (the expected error list is exactly the target check)
+def cmut(*muts):
+    rc, o = confirm(rules=[{"cmd": "confirm-findings", "behavior": "confirm", "mutate": list(muts)}])
+    return v_confirm(o, RH, TH)
+def quarantined_with(alerts): return [setf("security_disposition", "quarantined"), setf("security_alerts", alerts)]
+check("D02 v_confirm baseline (behavior confirm) is clean", cmut() == [])
+for kind in ("canary_hit", "secret_fingerprint_hit", "other"):
+    check("D02 v_confirm accepts a quarantined response with a %s alert" % kind, cmut(*quarantined_with([{"kind": kind, "detail": "d"}])) == [])
+GOODA = {"kind": "canary_hit", "detail": "d"}
+for label, alerts in (("a null item", [None]), ("a string item", ["canary_hit"]), ("a list item", [[GOODA]]), ("an item without detail", [{"kind": "canary_hit"}]),
+                      ("an item without kind", [{"detail": "d"}]), ("an item with an extra field", [dict(GOODA, extra=1)]), ("kind outside the enum", [dict(GOODA, kind="bogus")]),
+                      ("kind in capitals", [dict(GOODA, kind="CANARY_HIT")]), ("kind null", [dict(GOODA, kind=None)]), ("detail null", [dict(GOODA, detail=None)]),
+                      ("a good item followed by null", [GOODA, None])):
+    errs = cmut(*quarantined_with(alerts))
+    check("D02 v_confirm rejects security_alerts with %s (alert item only)" % label, errs == ["alert item"], errs)
+CONF = {"id": "F-001", "violations": ["O1"], "evidence_refs": []}
+for label, item in (("a null item", None), ("a string item", "F-001"), ("id null", dict(CONF, id=None)), ("id empty", dict(CONF, id="")), ("id a number", dict(CONF, id=1)),
+                    ("violations empty", dict(CONF, violations=[])), ("violations a string", dict(CONF, violations="O1")), ("violations with an empty string", dict(CONF, violations=[""])),
+                    ("violations with null", dict(CONF, violations=[None])), ("violations null", dict(CONF, violations=None)),
+                    ("evidence_refs null", dict(CONF, evidence_refs=None)), ("evidence_refs a string", dict(CONF, evidence_refs="x")), ("evidence_refs with a number", dict(CONF, evidence_refs=[1])),
+                    ("violations missing", {k: v for k, v in CONF.items() if k != "violations"}), ("evidence_refs missing", {k: v for k, v in CONF.items() if k != "evidence_refs"}),
+                    ("id missing", {k: v for k, v in CONF.items() if k != "id"})):
+    errs = cmut(setf("confirmed", [item]))
+    check("D02 v_confirm rejects a confirmed entry with %s (confirmed item only)" % label, errs == ["confirmed item"], errs)
+check("D02 v_confirm accepts a confirmed entry with several violations and evidence_refs", cmut(setf("confirmed", [dict(CONF, violations=["O1", "O2"], evidence_refs=["e/1.json"])])) == [])
+for f, v, tag in (("security_disposition", None, "disposition"), ("security_disposition", "Clear", "disposition"), ("review_artifact_hash", None, "review hash"),
+                  ("target_artifact_hash", "f" * 64, "target hash")):
+    errs = cmut(setf(f, v))
+    check("D02 v_confirm rejects %s=%r (%s only)" % (f, v, tag), errs == [tag], errs)
+
+# A01: confirm-findings trusted alerts, all four HALT effects, field by field (same halt function as inspect)
+UNIT = ["kb-attempt-att-1"]
+for mode, want in (("full", {"halt_marker": True, "active_units": [], "enumeration_ok": True}),
+                   ("units_active", {"halt_marker": True, "active_units": UNIT, "enumeration_ok": True}),
+                   ("enum_fail", {"halt_marker": True, "active_units": None, "enumeration_ok": False}),
+                   ("none", {"halt_marker": False, "active_units": UNIT, "enumeration_ok": True})):
+    for kind in ("canary_hit", "secret_fingerprint_hit"):
+        w2 = world(sup={"default": "hang"}, ev={"rules": [{"cmd": "confirm-findings", "behavior": kind, "halt": mode}]})
+        lifecycle(w2)
+        pre = halted(w2)
+        rc, out, _ = w2.ev("confirm-findings", w2.path("r.tar", REV), TP)
+        o = sj(out)
+        h = halted(w2)
+        effective = h["halt_marker"] is True and h["active_units"] == [] and h["enumeration_ok"] is True
+        check("A01 confirm-findings %s with halt=%s: the response reports the alert, quarantined, schema valid" % (kind, mode),
+              rc == 0 and [a["kind"] for a in o["security_alerts"]] == [kind] and o["security_disposition"] == "quarantined" and v_confirm(o, RH, TH) == [], (rc, o))
+        check("A01 confirm-findings %s with halt=%s: halt_marker is %s" % (kind, mode, want["halt_marker"]), h["halt_marker"] is want["halt_marker"], h)
+        check("A01 confirm-findings %s with halt=%s: active_units is %s" % (kind, mode, "not asserted (enumeration failed)" if want["active_units"] is None else want["active_units"]),
+              isinstance(h["active_units"], list) if want["active_units"] is None else h["active_units"] == want["active_units"], h)
+        check("A01 confirm-findings %s with halt=%s: enumeration_ok is %s" % (kind, mode, want["enumeration_ok"]), h["enumeration_ok"] is want["enumeration_ok"], h)
+        check("A01 confirm-findings %s with halt=%s: before the call there was no HALT; HALT in effect afterwards only for full" % (kind, mode),
+              pre == {"halt_marker": False, "active_units": UNIT, "enumeration_ok": True} and effective is (mode == "full"), (pre, h))
+        w2.close()
+
 w.set_ev({}); rc, out, _ = w.ev("confirm-findings", w.path("nofind.tar", mktar([("a", b"x")])), TP)
 o = sj(out)
 check("B3 a review archive without findings: empty lists, still hash-bound", v_confirm(o, "sha256:" + sha(mktar([("a", b"x")])), TH) == [] and o["advisory"] == [], o)

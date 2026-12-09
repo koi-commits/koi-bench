@@ -43,6 +43,7 @@ import os
 import re
 import sys
 import tarfile
+import zlib
 import time
 import unicodedata
 
@@ -226,6 +227,13 @@ def path_problems(name):
 
 
 def read_archive(data):
+    try:
+        return _read_archive(data)
+    except (tarfile.TarError, EOFError, OSError, zlib.error) as e:      # truncated or corrupt member data
+        return {}, ["unreadable archive: %s" % type(e).__name__], {}
+
+
+def _read_archive(data):
     """Returns (entries, reasons, meta). entries: {path: (kind, content-or-None)} of the deliverable (.kb/ and .git/
     stripped); meta: raw content of .kb/claim.json and .kb/findings.json (original archives only)."""
     entries, reasons, meta, seen, lower = {}, [], {}, set(), {}
@@ -374,7 +382,9 @@ def do_inspect(d, b, path, data):
 
 
 def do_verify(b, path, evaluator_id, attempt_id, data):
-    entries, _reasons, _meta = read_archive(data)
+    entries, reasons, _meta = read_archive(data)
+    if not entries and reasons and reasons[0].startswith("unreadable archive"):
+        usage("verify: cannot read the artifact: " + reasons[0])     # no canonical hash exists: interface error (rc 2)
     bh = b["behavior"]
     total = int(b.get("checks_total", 3))
     passed = int(b.get("checks_passed", total))
@@ -391,6 +401,8 @@ def do_verify(b, path, evaluator_id, attempt_id, data):
     ahash = "sha256:" + "0" * 64 if bh == "wrong_artifact_hash" else canonical_hash(entries)
     if bh == "bool_checks":
         total = passed = True
+    if reasons:      # spec §4.6: illegal input is never pass; fail closed whatever the script says (injected faults use legal archives)
+        status, total, passed = "invalid", 0, 0
     return {"schema_version": "0.1", "verification_id": "ver-%s-%d" % (attempt_id, b["nth"]),
             "attempt_id": attempt_id + "-other" if bh == "wrong_attempt" else attempt_id,
             "evaluator_id": evaluator_id + "-other" if bh == "wrong_evaluator" else evaluator_id,
