@@ -1,0 +1,51 @@
+{
+ "schema_version": "0.1",
+ "scenario_id": "A19-reviewer-differs-from-builder",
+ "spec_refs": [
+  "§4.1",
+  "§5.5",
+  "§9.1"
+ ],
+ "fake_supervisor": {
+  "default": "exit_ok"
+ },
+ "fake_evaluator": {
+  "default": "pass"
+ },
+ "files": {
+  "m1.json": {
+   "schema_version": "0.1",
+   "job_id": "job-000001",
+   "evaluator_id": "synthetic-python-v1",
+   "request_key": "request-000001",
+   "mode": "engineering",
+   "roles": {
+    "builder": "codex",
+    "reviewer": "codex"
+   }
+  }
+ },
+ "steps": [
+  {
+   "op": "init",
+   "expect_exit": 0
+  },
+  {
+   "op": "submit",
+   "manifest": "m1.json",
+   "expect_exit": 0
+  },
+  {
+   "op": "run",
+   "expect_exit": 0
+  }
+ ],
+ "expect": [
+  {
+   "after_step": 2,
+   "path": "jobs.0.promotions.0",
+   "absent": true
+  }
+ ],
+ "oracle": true
+}

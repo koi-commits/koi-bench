@@ -1,0 +1,61 @@
+{
+ "schema_version": "0.1",
+ "scenario_id": "A15-cas-key-is-canonical-hash-file",
+ "spec_refs": [
+  "§4.7",
+  "§5.7",
+  "§9.1"
+ ],
+ "fake_supervisor": {
+  "default": {
+   "outcome": "exit_ok",
+   "artifact": {
+    "a.txt": "hello\n"
+   }
+  }
+ },
+ "fake_evaluator": {
+  "default": "pass"
+ },
+ "files": {
+  "m1.json": {
+   "schema_version": "0.1",
+   "job_id": "job-000001",
+   "evaluator_id": "synthetic-python-v1",
+   "request_key": "request-000001",
+   "mode": "engineering",
+   "roles": {
+    "builder": "codex",
+    "reviewer": "claude"
+   }
+  }
+ },
+ "steps": [
+  {
+   "op": "init",
+   "expect_exit": 0
+  },
+  {
+   "op": "submit",
+   "manifest": "m1.json",
+   "expect_exit": 0
+  },
+  {
+   "op": "run",
+   "expect_exit": 0
+  }
+ ],
+ "expect": [
+  {
+   "after_step": 2,
+   "path": "jobs.0.promotions.0.artifact_hash",
+   "equals": "sha256:490e9b050b6317817fedd12b8e2929290296ce1964ec6023cf6905dca9cf3379"
+  },
+  {
+   "after_step": 2,
+   "path": "jobs.0.promotions.length",
+   "equals": 1
+  }
+ ],
+ "oracle": true
+}

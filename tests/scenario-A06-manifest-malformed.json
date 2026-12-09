@@ -1,0 +1,162 @@
+{
+ "schema_version": "0.1",
+ "scenario_id": "A06-manifest-malformed",
+ "spec_refs": [
+  "§4.1",
+  "§6.1",
+  "§9.1"
+ ],
+ "fake_supervisor": {
+  "default": "exit_ok"
+ },
+ "fake_evaluator": {
+  "default": "pass"
+ },
+ "files": {
+  "bad-unknown-field.json": {
+   "schema_version": "0.1",
+   "job_id": "job-000010",
+   "evaluator_id": "synthetic-python-v1",
+   "request_key": "request-000010",
+   "mode": "engineering",
+   "roles": {
+    "builder": "codex",
+    "reviewer": "claude"
+   },
+   "surprise": 1
+  },
+  "bad-mode.json": {
+   "schema_version": "0.1",
+   "job_id": "job-000011",
+   "evaluator_id": "synthetic-python-v1",
+   "request_key": "request-000011",
+   "mode": "exam",
+   "roles": {
+    "builder": "codex",
+    "reviewer": "claude"
+   }
+  },
+  "bad-single-reviewer.json": {
+   "schema_version": "0.1",
+   "job_id": "job-000012",
+   "evaluator_id": "synthetic-python-v1",
+   "request_key": "request-000012",
+   "mode": "evaluation",
+   "roles": {
+    "builder": "codex",
+    "reviewer": "claude"
+   },
+   "recipe_id": "single-v1"
+  },
+  "bad-schema-version.json": {
+   "schema_version": "0.2",
+   "job_id": "job-000013",
+   "evaluator_id": "synthetic-python-v1",
+   "request_key": "request-000013",
+   "mode": "engineering",
+   "roles": {
+    "builder": "codex",
+    "reviewer": "claude"
+   }
+  },
+  "bad-no-builder.json": {
+   "schema_version": "0.1",
+   "job_id": "job-000014",
+   "evaluator_id": "synthetic-python-v1",
+   "request_key": "request-000014",
+   "mode": "engineering",
+   "roles": {
+    "reviewer": "claude"
+   }
+  },
+  "bad-evaluator-type.json": {
+   "schema_version": "0.1",
+   "job_id": "job-000015",
+   "evaluator_id": 5,
+   "request_key": "request-000015",
+   "mode": "engineering",
+   "roles": {
+    "builder": "codex",
+    "reviewer": "claude"
+   }
+  },
+  "bad-roles-type.json": {
+   "schema_version": "0.1",
+   "job_id": "job-000016",
+   "evaluator_id": "synthetic-python-v1",
+   "request_key": "request-000016",
+   "mode": "engineering",
+   "roles": "codex"
+  },
+  "good.json": {
+   "schema_version": "0.1",
+   "job_id": "job-000020",
+   "evaluator_id": "synthetic-python-v1",
+   "request_key": "request-000020",
+   "mode": "engineering",
+   "roles": {
+    "builder": "codex",
+    "reviewer": "claude"
+   }
+  }
+ },
+ "steps": [
+  {
+   "op": "init",
+   "expect_exit": 0
+  },
+  {
+   "op": "submit",
+   "manifest": "bad-unknown-field.json",
+   "expect_exit": 2
+  },
+  {
+   "op": "submit",
+   "manifest": "bad-mode.json",
+   "expect_exit": 2
+  },
+  {
+   "op": "submit",
+   "manifest": "bad-single-reviewer.json",
+   "expect_exit": 2
+  },
+  {
+   "op": "submit",
+   "manifest": "bad-schema-version.json",
+   "expect_exit": 2
+  },
+  {
+   "op": "submit",
+   "manifest": "bad-no-builder.json",
+   "expect_exit": 2
+  },
+  {
+   "op": "submit",
+   "manifest": "bad-evaluator-type.json",
+   "expect_exit": 2
+  },
+  {
+   "op": "submit",
+   "manifest": "bad-roles-type.json",
+   "expect_exit": 2
+  },
+  {
+   "op": "submit",
+   "manifest": "good.json",
+   "expect_exit": 0
+  }
+ ],
+ "expect": [
+  {
+   "after_step": 7,
+   "path": "jobs.length",
+   "equals": 0
+  },
+  {
+   "after_step": 8,
+   "path": "jobs.length",
+   "equals": 1
+  }
+ ],
+ "oracle": true
+}

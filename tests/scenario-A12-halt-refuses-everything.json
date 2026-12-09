@@ -1,0 +1,68 @@
+{
+ "schema_version": "0.1",
+ "scenario_id": "A12-halt-refuses-everything",
+ "spec_refs": [
+  "§5.9",
+  "§9.1"
+ ],
+ "fake_supervisor": {
+  "default": "exit_ok"
+ },
+ "fake_evaluator": {
+  "default": "pass"
+ },
+ "files": {
+  "m1.json": {
+   "schema_version": "0.1",
+   "job_id": "job-000001",
+   "evaluator_id": "synthetic-python-v1",
+   "request_key": "request-000001",
+   "mode": "engineering",
+   "roles": {
+    "builder": "codex",
+    "reviewer": "claude"
+   }
+  }
+ },
+ "steps": [
+  {
+   "op": "init",
+   "expect_exit": 0
+  },
+  {
+   "op": "submit",
+   "manifest": "m1.json",
+   "expect_exit": 0
+  },
+  {
+   "op": "halt",
+   "expect_exit": 0
+  },
+  {
+   "op": "run"
+  }
+ ],
+ "expect": [
+  {
+   "after_step": 2,
+   "path": "halted",
+   "equals": true
+  },
+  {
+   "after_step": 3,
+   "path": "halted",
+   "equals": true
+  },
+  {
+   "after_step": 3,
+   "path": "jobs.0.attempts.length",
+   "equals": 0
+  },
+  {
+   "after_step": 3,
+   "path": "jobs.0.promotions.length",
+   "equals": 0
+  }
+ ],
+ "oracle": true
+}

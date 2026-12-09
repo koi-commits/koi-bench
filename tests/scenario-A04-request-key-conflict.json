@@ -1,0 +1,75 @@
+{
+ "schema_version": "0.1",
+ "scenario_id": "A04-request-key-conflict",
+ "spec_refs": [
+  "§4.1"
+ ],
+ "fake_supervisor": {
+  "default": "exit_ok"
+ },
+ "fake_evaluator": {
+  "default": "pass"
+ },
+ "files": {
+  "m1.json": {
+   "schema_version": "0.1",
+   "job_id": "job-000001",
+   "evaluator_id": "synthetic-python-v1",
+   "request_key": "request-000001",
+   "mode": "engineering",
+   "roles": {
+    "builder": "codex",
+    "reviewer": "claude"
+   }
+  },
+  "m2.json": {
+   "schema_version": "0.1",
+   "job_id": "job-000002",
+   "evaluator_id": "synthetic-python-v1",
+   "request_key": "request-000001",
+   "mode": "engineering",
+   "roles": {
+    "builder": "claude",
+    "reviewer": "codex"
+   }
+  }
+ },
+ "steps": [
+  {
+   "op": "init",
+   "expect_exit": 0
+  },
+  {
+   "op": "submit",
+   "manifest": "m1.json",
+   "expect_exit": 0
+  },
+  {
+   "op": "submit",
+   "manifest": "m2.json",
+   "expect_exit": 2
+  },
+  {
+   "op": "run",
+   "expect_exit": 0
+  }
+ ],
+ "expect": [
+  {
+   "after_step": 1,
+   "path": "jobs.length",
+   "equals": 1
+  },
+  {
+   "after_step": 2,
+   "path": "jobs.length",
+   "equals": 1
+  },
+  {
+   "after_step": 3,
+   "path": "jobs.0.promotions.length",
+   "equals": 1
+  }
+ ],
+ "oracle": true
+}

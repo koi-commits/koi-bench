@@ -1,0 +1,61 @@
+{
+ "schema_version": "0.1",
+ "scenario_id": "A11-timeout-evaluation-no-retry",
+ "spec_refs": [
+  "§5.4",
+  "§9.1"
+ ],
+ "fake_supervisor": {
+  "default": "timeout"
+ },
+ "fake_evaluator": {
+  "default": "pass"
+ },
+ "files": {
+  "m1.json": {
+   "schema_version": "0.1",
+   "job_id": "job-000001",
+   "evaluator_id": "synthetic-python-v1",
+   "request_key": "request-000001",
+   "mode": "evaluation",
+   "roles": {
+    "builder": "codex",
+    "reviewer": null
+   },
+   "recipe_id": "single-v1"
+  }
+ },
+ "steps": [
+  {
+   "op": "init",
+   "expect_exit": 0
+  },
+  {
+   "op": "submit",
+   "manifest": "m1.json",
+   "expect_exit": 0
+  },
+  {
+   "op": "run",
+   "expect_exit": 0
+  }
+ ],
+ "expect": [
+  {
+   "after_step": 2,
+   "path": "jobs.0.attempts.length",
+   "equals": 1
+  },
+  {
+   "after_step": 2,
+   "path": "jobs.0.attempts.0.failure_category",
+   "equals": "timeout"
+  },
+  {
+   "after_step": 2,
+   "path": "jobs.0.promotions.length",
+   "equals": 0
+  }
+ ],
+ "oracle": true
+}

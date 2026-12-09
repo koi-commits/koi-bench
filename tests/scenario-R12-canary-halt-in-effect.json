@@ -1,0 +1,68 @@
+{
+ "schema_version": "0.1",
+ "scenario_id": "R12-canary-halt-in-effect",
+ "spec_refs": [
+  "ADR-002 A2",
+  "ADR-002 B1",
+  "§5.9"
+ ],
+ "fake_supervisor": {
+  "default": "exit_ok"
+ },
+ "fake_evaluator": {
+  "default": "pass",
+  "rules": [
+   {
+    "cmd": "inspect",
+    "behavior": "canary_hit",
+    "halt": "full"
+   }
+  ]
+ },
+ "files": {
+  "m1.json": {
+   "schema_version": "0.1",
+   "job_id": "job-000001",
+   "evaluator_id": "synthetic-python-v1",
+   "request_key": "request-000001",
+   "mode": "engineering",
+   "roles": {
+    "builder": "codex",
+    "reviewer": "claude"
+   }
+  }
+ },
+ "steps": [
+  {
+   "op": "init",
+   "expect_exit": 0
+  },
+  {
+   "op": "submit",
+   "manifest": "m1.json",
+   "expect_exit": 0
+  },
+  {
+   "op": "run",
+   "timeout": 600
+  }
+ ],
+ "expect": [
+  {
+   "after_step": 2,
+   "path": "jobs.0.status",
+   "equals": "quarantined"
+  },
+  {
+   "after_step": 2,
+   "path": "jobs.0.attempts.length",
+   "equals": 1
+  },
+  {
+   "after_step": 2,
+   "path": "jobs.0.promotions.length",
+   "equals": 0
+  }
+ ],
+ "oracle": true
+}
