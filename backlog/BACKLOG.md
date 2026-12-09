@@ -1,4 +1,4 @@
-# koi-bench Backlog v1.2
+# koi-bench Backlog v1.3
 
 由 `tools/backlog_source.py` 生成（`python3 tools/gen_backlog.py`），请勿手改本文件。
 
@@ -396,6 +396,8 @@ O01
 - [ ] 只允许规范列出的状态转换；非法转换有单元测试
 - [ ] 写前意图先于 supervisor 调用提交；事件表只追加
 - [ ] `status --json` 满足规范 §6.2 字段
+- [ ] `job_id` 在全部 `request_key` 之间唯一：同一 `job_id` 对应不同 `request_key` 时拒绝
+- [ ] 登记与状态写入在 rename 之后 fsync 目录
 
 #### 交付证据
 - [ ] PR 描述含变更摘要与复现命令（`bash tests/run_all.sh` 或本票指定命令）
@@ -619,6 +621,9 @@ B01
 - [ ] 最终判定只在沙箱外；checks_total=0 → invalid；不读取被测代码可改写的判定文件
 - [ ] 超时、无效输入、基础设施错误分别分类
 - [ ] 离线测试覆盖正确/错误样本；真实沙箱中的运行在 I02 前由 S06 的 R07/R08 覆盖
+- [ ] `FAILURE_CATEGORIES` 与 §5.4 一致
+- [ ] `task-validate` 核对 `task_id` 与目录名一致、拒绝空的 `ref/` 和 `wrong/`、`version` 拒绝 bool
+- [ ] driver 自检：参考解 pass、错误解 fail（B01 合同 T16）
 
 #### 交付证据
 - [ ] PR 描述含变更摘要与复现命令（`bash tests/run_all.sh` 或本票指定命令）
@@ -856,6 +861,7 @@ P02
 - [ ] 门禁记录可信组件（TCB、判定代码）哈希；当前哈希不一致时旧 PASS 失效，必须重跑（ADR-001 第 7 条）
 - [ ] 有效截止时间 = min(koi 授权窗口, 已知 provider 使用限制)；同步修改 g0-host.ps1 的提示文字（ADR-001 第 4 条）
 - [ ] 离线回归：复现上述 g1_report 缺陷的测试先失败后通过；每个门禁条件缺一项即拒绝
+- [ ] relay public 列表包含验收套件中的 fake-evaluator 目录（`acceptance/fake-evaluator`），旧的 mock-agent 入口提示同步更新
 
 #### 预期结束状态
 VERIFIED（离线）；实机部分由 I02、I03 承接
@@ -948,6 +954,8 @@ I02, B05
 - [ ] 同一冻结任务集分别运行 S-A、S-B；评测中禁止转交；任务集哈希与 B05 一致
 - [ ] 配置、CLI 版本、原生用量、异常与基础设施事件原样保留
 - [ ] 额度不足时按实际覆盖交付，未完成项保留为 NOT_STARTED/BLOCKED
+- [ ] pilot 记录必须带 `run_id`；`contamination` 取值符合 B01 合同（不能是 "see G0 C06"）
+- [ ] 导出过滤（B01 合同 R23）；devset 哈希在 pilot 开始前重算（D18）；运行日志只追加（R22）；外部输入经 `loads_strict`（X04）
 
 #### 交付证据
 - [ ] PR 描述含变更摘要与复现命令（`bash tests/run_all.sh` 或本票指定命令）

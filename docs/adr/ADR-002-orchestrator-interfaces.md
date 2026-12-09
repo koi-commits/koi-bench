@@ -1,6 +1,6 @@
 # ADR-002：编排器外部接口（supervisor collect、evaluator 契约、验收设施）
 
-- 状态：提议（技术负责人起草，副负责人 ChatGPT 审查结论为 ACCEPT WITH AMENDMENTS，本文已纳入全部修订）；修订 2 纳入 Codex 对 PR #39 的审查（5 项 confirmed_defect、1 项 advisory）；修订 3 纳入 Codex 对修订 2 的复审（3 项 confirmed_defect）；待 koi 在 PR 中批准
+- 状态：提议（技术负责人起草，副负责人 ChatGPT 审查结论为 ACCEPT WITH AMENDMENTS，本文已纳入全部修订）；修订 2 纳入 Codex 对 PR #39 的审查（5 项 confirmed_defect、1 项 advisory）；修订 3 纳入 Codex 对修订 2 的复审（3 项 confirmed_defect）；修订 4 只改措辞、不改语义（A2 活动状态的定义、B4 与 §5.4 的对应关系、F 节补充验证记录字段的暴露方式）；待 koi 在 PR 中批准
 - 决策人：koi；起草：Claude；审查：ChatGPT
 - 日期：2026-12-08
 - 范围：只补齐接口契约，不改变总体架构、威胁模型和既有安全门禁。本文批准的是接口设计，不代表代码已验收，也不授权真实账户接入或无人值守执行。
@@ -38,7 +38,7 @@
 ```
 
 - `halt_marker`：HALT 标记是否存在。
-- `active_units`：当前仍处于活动状态的 `kb-attempt-*`、`kb-evalrun-*` 单元列表。
+- `active_units`：当前仍处于活动状态的 `kb-attempt-*`、`kb-evalrun-*` 单元列表。"活动状态"包括 `active`、`activating`、`deactivating`、`reloading`。
 - `enumeration_ok`：枚举单元的命令是否成功。为 `false` 时，`active_units` 不可信。
 - **全局 HALT 已生效**，当且仅当 `halt_marker=true`、`enumeration_ok=true`、`active_units=[]` 三条同时成立。
 - 这是只读查询，不写任何状态，不读取 Agent 内容。M2 只由 fake supervisor 实现；真实 supervisor 的实现归入 F01。
@@ -150,7 +150,7 @@ M2 阶段只由 fake supervisor 实现这些规则，不修改现有的特权 su
 
 - 退出码 0 表示接口调用成功，业务结论看 JSON。例如 `verify` 返回 `status=fail`、`inspect` 返回 `ok=false`，退出码都是 0。
 - 以下情况都属于接口或基础设施错误：非零退出码、超时、没有输出、JSON 畸形（包括重复键、NaN、Infinity）、违反 B1–B3 的 schema 或一致性规则、哈希绑定不符。
-- 这些错误**全部**映射为 `failure_category=unclassified`，包括 evaluator 调用本身超时。调用超时是接口故障，不能映射为业务的 `timeout`：后者在评测模式下会记为成绩，前者只能记为基础设施事件、不计成绩（§5.4 同一行）。**不新增**状态枚举。B2 的业务结论映射见上表，与接口错误互不混用。
+- 这些错误**全部**映射为 `failure_category=unclassified`，包括 evaluator 调用本身超时。调用超时是接口故障，不能映射为业务的 `timeout`：后者在评测模式下会记为成绩，前者只能记为基础设施事件、不计成绩（§5.4 中两类分属不同行：业务 `timeout` 计成绩，`unclassified` 不计成绩）。**不新增**状态枚举。B2 的业务结论映射见上表，与接口错误互不混用。
 - `infra_crash` 已在 §5.4 中列出，但 rc5 的 `kb_evaltool.FAILURE_CATEGORIES`（oracle O7 的枚举）漏收了它。该同步归入 O03 的验收设施 PR（见 F），不再归 B03。
 - 任何接口异常都不得被当作 PASS。
 
@@ -197,6 +197,7 @@ O03 改为：fake supervisor、fake evaluator、null-stub。
 6. `kb_evaltool.FAILURE_CATEGORIES`（oracle O7 的枚举）补入 `infra_crash`，与 §5.4 一致。
 7. oracle O3 加强：每个晋升对应的 pass 验证记录，其 `artifact_hash` 必须等于晋升对象的规范化哈希，`evaluator_id` 必须是该 job 注册的 evaluator，且 `checks_total > 0`、`checks_passed == checks_total`。只按 `attempt_id` 匹配 PASS 不够。
 8. 验收：对生成的场景包列出成员，确认 `suite/fake-evaluator/fake_evaluator.py` 确实被打包且其 SHA-256 与仓库文件一致；执行器从包内路径加载。
+9. 验收所需的验证记录字段（`artifact_hash`、`evaluator_id`、`checks_total`、`checks_passed`）通过编排器的 `status --json` 的 `verifications` 暴露。这是对 §6.2 最小字段的扩充，仅用于离线验收。
 
 ### 必须补充的回归场景（写入 O07，共 14 个）
 
