@@ -47,6 +47,8 @@
   {
    "op": "run",
    "env": {
+    "KB_EVAL_TIMEOUT_S": "5",
+    "KB_HALT_CONFIRM_TIMEOUT_S": "5",
     "KB_NOW": "2030-01-01T00:00:00Z"
    },
    "expect_exit": 0

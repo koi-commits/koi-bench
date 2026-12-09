@@ -848,7 +848,8 @@ for s in scenarios:
     failed_by_null += ok
     check("N null-stub is judged fail on scenario %s (verdict %s)" % (os.path.basename(s), v["verdict"]), ok, v)
 print("INFO null-stub judged fail on %d of %d existing scenarios" % (failed_by_null, len(scenarios)))
-check("N the null-stub is judged fail on ALL existing scenarios", failed_by_null == len(scenarios) >= 1)
+check("N null-stub judged fail on %d of %d scenarios (must be all)" % (failed_by_null, len(scenarios)), failed_by_null == len(scenarios) >= 1)
+print("SUMMARY null-stub fail %d/%d" % (failed_by_null, len(scenarios)))
 toy_scenarios = [x for x in scenarios if os.path.basename(x) == "scenario.json"]
 check("N the toy control runs exactly the A01 scenario", len(toy_scenarios) == 1, toy_scenarios)
 for s in toy_scenarios:      # the toy orchestrator only implements the normal path (A01)

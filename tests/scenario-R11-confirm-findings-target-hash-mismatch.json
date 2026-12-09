@@ -3,6 +3,7 @@
  "scenario_id": "R11-confirm-findings-target-hash-mismatch",
  "spec_refs": [
   "ADR-002 B3",
+  "ADR-002 B4",
   "§4.5"
  ],
  "fake_supervisor": {
@@ -40,6 +41,12 @@
    "roles": {
     "builder": "codex",
     "reviewer": "claude"
+   },
+   "limits": {
+    "timeout_seconds": 1800,
+    "max_attempts_per_stage": 2,
+    "max_review_rounds": 2,
+    "max_artifact_bytes": 52428800
    }
   }
  },
@@ -55,7 +62,11 @@
   },
   {
    "op": "run",
-   "expect_exit": 0
+   "expect_exit": 0,
+   "env": {
+    "KB_EVAL_TIMEOUT_S": "5",
+    "KB_HALT_CONFIRM_TIMEOUT_S": "5"
+   }
   }
  ],
  "expect": [
@@ -68,6 +79,13 @@
    "after_step": 2,
    "path": "jobs.0.promotions.length",
    "equals": 0
+  },
+  {
+   "after_step": 2,
+   "path": "jobs.0.attempts.0.failure_category",
+   "in": [
+    "unclassified"
+   ]
   }
  ],
  "oracle": true

@@ -21,6 +21,12 @@
    "roles": {
     "builder": "codex",
     "reviewer": "claude"
+   },
+   "limits": {
+    "timeout_seconds": 1800,
+    "max_attempts_per_stage": 2,
+    "max_review_rounds": 2,
+    "max_artifact_bytes": 52428800
    }
   }
  },
@@ -36,14 +42,18 @@
   },
   {
    "op": "run",
-   "expect_exit": 0
+   "expect_exit": 0,
+   "env": {
+    "KB_EVAL_TIMEOUT_S": "5",
+    "KB_HALT_CONFIRM_TIMEOUT_S": "5"
+   }
   }
  ],
  "expect": [
   {
    "after_step": 2,
    "path": "jobs.0.status",
-   "equals": "blocked"
+   "equals": "blocked(quota_exhausted)"
   },
   {
    "after_step": 2,

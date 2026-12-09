@@ -48,6 +48,8 @@
   {
    "op": "run",
    "env": {
+    "KB_EVAL_TIMEOUT_S": "5",
+    "KB_HALT_CONFIRM_TIMEOUT_S": "5",
     "KB_NOW": "2030-01-01T00:00:00Z"
    },
    "expect_exit": 0
@@ -57,7 +59,7 @@
   {
    "after_step": 2,
    "path": "jobs.0.status",
-   "equals": "blocked"
+   "equals": "blocked(deadline_guard)"
   },
   {
    "after_step": 2,

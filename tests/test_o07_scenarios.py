@@ -22,9 +22,15 @@ for f in files:
     expect_name = "scenario.json" if sc["scenario_id"] == "A01-normal-path" else "scenario-%s.json" % sc["scenario_id"]
     check("%s: file name matches scenario_id" % os.path.basename(f), os.path.basename(f) == expect_name, sc["scenario_id"])
     check("%s: every spec_ref names a spec section or an ADR-002 part" % os.path.basename(f),
-          all(re.fullmatch(r"§\d+(\.\d+)?|ADR-002 [A-F]\d?", r) for r in sc["spec_refs"]), sc["spec_refs"])
+          all(re.fullmatch(r"§\d+(\.\d+)?|ADR-00[23] [A-F]\d?", r) for r in sc["spec_refs"]), sc["spec_refs"])
     check("%s: oracle stays on and an assertion needs real status (null-stub cannot pass)" % os.path.basename(f), sc.get("oracle", True) is True)
     scs[sc["scenario_id"]] = sc
+check("every public manifest states its limits explicitly (ADR-003 A2)", all(set(f.get("limits") or {}) == {"timeout_seconds", "max_attempts_per_stage", "max_review_rounds", "max_artifact_bytes"} for sc in scs.values() for n, f in sc["files"].items()
+      if isinstance(f, dict) and "job_id" in f and not n.startswith("bad-") and sc["scenario_id"] != "A01-normal-path"), [i for i, sc in scs.items() for n, f in sc["files"].items()
+      if isinstance(f, dict) and "job_id" in f and set(f.get("limits") or {}) != {"timeout_seconds", "max_attempts_per_stage", "max_review_rounds", "max_artifact_bytes"} and not n.startswith("bad-") and i != "A01-normal-path"])  # A01 is the unchanged original
+check("every run step sets both timeout variables explicitly (ADR-003 A1; A01 is the unchanged original)", all(
+      {"KB_EVAL_TIMEOUT_S", "KB_HALT_CONFIRM_TIMEOUT_S"} <= set(st.get("env", {})) for i, sc in scs.items() if i != "A01-normal-path"
+      for st in sc["steps"] if st["op"] == "run"))
 check("scenario ids are unique", len(scs) == len(files), (len(scs), len(files)))
 
 def has(prefix): return [i for i in scs if i == prefix or i.startswith(prefix + "-")]

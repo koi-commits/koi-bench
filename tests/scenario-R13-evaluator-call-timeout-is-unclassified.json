@@ -3,7 +3,8 @@
  "scenario_id": "R13-evaluator-call-timeout-is-unclassified",
  "spec_refs": [
   "ADR-002 B4",
-  "§5.4"
+  "§5.4",
+  "ADR-003 A1"
  ],
  "fake_supervisor": {
   "default": "exit_ok"
@@ -29,7 +30,13 @@
     "builder": "codex",
     "reviewer": null
    },
-   "recipe_id": "single-v1"
+   "recipe_id": "single-v1",
+   "limits": {
+    "timeout_seconds": 1800,
+    "max_attempts_per_stage": 2,
+    "max_review_rounds": 2,
+    "max_artifact_bytes": 52428800
+   }
   }
  },
  "steps": [
@@ -44,7 +51,11 @@
   },
   {
    "op": "run",
-   "timeout": 600
+   "env": {
+    "KB_EVAL_TIMEOUT_S": "5",
+    "KB_HALT_CONFIRM_TIMEOUT_S": "5"
+   },
+   "timeout": 120
   }
  ],
  "expect": [

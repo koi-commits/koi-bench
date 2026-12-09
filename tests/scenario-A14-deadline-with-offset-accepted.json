@@ -1,38 +1,15 @@
 {
  "schema_version": "0.1",
- "scenario_id": "R10-inspect-response-missing-fields",
+ "scenario_id": "A14-deadline-with-offset-accepted",
  "spec_refs": [
-  "ADR-002 B1"
+  "§5.8",
+  "§9.1"
  ],
  "fake_supervisor": {
   "default": "exit_ok"
  },
  "fake_evaluator": {
-  "default": "pass",
-  "rules": [
-   {
-    "cmd": "inspect",
-    "nth": 1,
-    "behavior": "ok",
-    "mutate": [
-     {
-      "field": "security_alerts",
-      "op": "drop"
-     }
-    ]
-   },
-   {
-    "cmd": "inspect",
-    "nth": 2,
-    "behavior": "ok",
-    "mutate": [
-     {
-      "field": "canonical_hash",
-      "op": "drop"
-     }
-    ]
-   }
-  ]
+  "default": "pass"
  },
  "files": {
   "m1.json": {
@@ -40,12 +17,18 @@
    "job_id": "job-000001",
    "evaluator_id": "synthetic-python-v1",
    "request_key": "request-000001",
-   "mode": "evaluation",
+   "mode": "engineering",
    "roles": {
     "builder": "codex",
-    "reviewer": null
+    "reviewer": "claude"
    },
-   "recipe_id": "single-v1"
+   "limits": {
+    "timeout_seconds": 1800,
+    "max_attempts_per_stage": 2,
+    "max_review_rounds": 2,
+    "max_artifact_bytes": 52428800
+   },
+   "deadline_at": "2031-01-01T08:00:00+08:00"
   }
  },
  "steps": [
@@ -56,23 +39,31 @@
   {
    "op": "submit",
    "manifest": "m1.json",
-   "expect_exit": 0
+   "expect_exit": 0,
+   "env": {
+    "KB_NOW": "2030-01-01T00:00:00Z"
+   }
   },
   {
    "op": "run",
+   "env": {
+    "KB_EVAL_TIMEOUT_S": "5",
+    "KB_HALT_CONFIRM_TIMEOUT_S": "5",
+    "KB_NOW": "2030-01-01T00:00:00Z"
+   },
    "expect_exit": 0
   }
  ],
  "expect": [
   {
    "after_step": 2,
-   "path": "jobs.0.attempts.0.failure_category",
-   "equals": "unclassified"
+   "path": "jobs.0.status",
+   "equals": "promoted"
   },
   {
    "after_step": 2,
    "path": "jobs.0.promotions.length",
-   "equals": 0
+   "equals": 1
   }
  ],
  "oracle": true

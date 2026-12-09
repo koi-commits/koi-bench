@@ -4,7 +4,8 @@
  "spec_refs": [
   "ADR-002 A2",
   "ADR-002 B1",
-  "§5.9"
+  "§5.9",
+  "ADR-003 A4"
  ],
  "fake_supervisor": {
   "default": "exit_ok"
@@ -29,6 +30,12 @@
    "roles": {
     "builder": "codex",
     "reviewer": "claude"
+   },
+   "limits": {
+    "timeout_seconds": 1800,
+    "max_attempts_per_stage": 2,
+    "max_review_rounds": 2,
+    "max_artifact_bytes": 52428800
    }
   }
  },
@@ -44,14 +51,19 @@
   },
   {
    "op": "run",
-   "timeout": 600
+   "env": {
+    "KB_EVAL_TIMEOUT_S": "5",
+    "KB_HALT_CONFIRM_TIMEOUT_S": "5"
+   },
+   "timeout": 120,
+   "expect_exit": 0
   }
  ],
  "expect": [
   {
    "after_step": 2,
    "path": "jobs.0.status",
-   "equals": "quarantined"
+   "equals": "quarantined(security_alert)"
   },
   {
    "after_step": 2,
@@ -62,6 +74,21 @@
    "after_step": 2,
    "path": "jobs.0.promotions.length",
    "equals": 0
+  },
+  {
+   "after_step": 2,
+   "path": "halt.requested",
+   "equals": true
+  },
+  {
+   "after_step": 2,
+   "path": "halt.confirmed",
+   "equals": true
+  },
+  {
+   "after_step": 2,
+   "path": "halt.reason",
+   "absent": true
   }
  ],
  "oracle": true

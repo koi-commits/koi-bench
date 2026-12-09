@@ -28,7 +28,13 @@
     "builder": "codex",
     "reviewer": null
    },
-   "recipe_id": "single-v1"
+   "recipe_id": "single-v1",
+   "limits": {
+    "timeout_seconds": 1800,
+    "max_attempts_per_stage": 2,
+    "max_review_rounds": 2,
+    "max_artifact_bytes": 52428800
+   }
   }
  },
  "steps": [
@@ -43,7 +49,11 @@
   },
   {
    "op": "run",
-   "expect_exit": 0
+   "expect_exit": 0,
+   "env": {
+    "KB_EVAL_TIMEOUT_S": "5",
+    "KB_HALT_CONFIRM_TIMEOUT_S": "5"
+   }
   }
  ],
  "expect": [
