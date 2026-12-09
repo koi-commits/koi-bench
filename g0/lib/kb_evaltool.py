@@ -640,9 +640,19 @@ def oracle(status, root_files, registered=None):
                 options = [pass_defects(p, x, registered.get(jid)) for x in passing]
                 if all(options):
                     v.extend(min(options, key=len))
-            src = by_id[aid]
+            src_adapter = by_id[aid].get("adapter_id")
+            if not isinstance(src_adapter, str) or not src_adapter:
+                v.append("O6 promoted attempt adapter_id is missing or empty, self-review cannot be checked (%s)" % p.get("slot"))
+                continue
             for a in atts:
-                if a.get("stage") == "review" and a.get("adapter_id") == src.get("adapter_id"):
+                if a.get("stage") != "review":
+                    continue
+                rev_adapter = a.get("adapter_id")
+                if not isinstance(rev_adapter, str) or not rev_adapter:
+                    msg = "O6 review attempt %s adapter_id is missing or empty" % a.get("attempt_id")
+                    if msg not in v:
+                        v.append(msg)
+                elif rev_adapter == src_adapter:
                     v.append("O6 self-review on %s" % p.get("slot"))
         if job.get("status") == "promoted" and not any(str(p.get("slot", "")).startswith("final#") for p in promos):
             v.append("O8 promoted without final slot")
@@ -863,7 +873,7 @@ def cmd_scenario_pack(args):
     errs = validate_scenario(sc)
     if errs:
         out({"ok": False, "errors": errs})
-        return 0
+        return 2
     if not os.path.isdir(os.path.join(args.suite_dir, "acceptance", "fake-evaluator")):
         out({"ok": False, "errors": ["fake-evaluator directory missing: acceptance/fake-evaluator"]})
         return 2
