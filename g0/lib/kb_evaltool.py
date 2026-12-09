@@ -628,18 +628,22 @@ def oracle(status, root_files, registered=None):
                 rep = inspect_stream(io.BytesIO(obj), canaries=[], fps=set())
                 if rep["canonical_hash"] != h:
                     v.append("O2 %s CAS hash mismatch" % h[:20])
-            passing = [x for x in verifs if isinstance(x, dict) and x.get("attempt_id") == p.get("attempt_id") and x.get("status") == "pass"]
+            aid = p.get("attempt_id")
+            if not isinstance(aid, str) or not aid or aid not in by_id:
+                v.append("O3 promotion attempt_id is missing, empty or not an attempt of this job (%s)" % p.get("slot"))
+                v.append("O6 promoted attempt unknown, self-review cannot be checked (%s)" % p.get("slot"))
+                continue
+            passing = [x for x in verifs if isinstance(x, dict) and x.get("attempt_id") == aid and x.get("status") == "pass"]
             if not passing:
                 v.append("O3 promotion without passing verification (%s)" % p.get("slot"))
             else:
                 options = [pass_defects(p, x, registered.get(jid)) for x in passing]
                 if all(options):
                     v.extend(min(options, key=len))
-            src = by_id.get(p.get("attempt_id"))
-            if src:
-                for a in atts:
-                    if a.get("stage") == "review" and a.get("adapter_id") == src.get("adapter_id"):
-                        v.append("O6 self-review on %s" % p.get("slot"))
+            src = by_id[aid]
+            for a in atts:
+                if a.get("stage") == "review" and a.get("adapter_id") == src.get("adapter_id"):
+                    v.append("O6 self-review on %s" % p.get("slot"))
         if job.get("status") == "promoted" and not any(str(p.get("slot", "")).startswith("final#") for p in promos):
             v.append("O8 promoted without final slot")
     return {"ok": not v, "violations": v[:50]}
@@ -860,6 +864,9 @@ def cmd_scenario_pack(args):
     if errs:
         out({"ok": False, "errors": errs})
         return 0
+    if not os.path.isdir(os.path.join(args.suite_dir, "acceptance", "fake-evaluator")):
+        out({"ok": False, "errors": ["fake-evaluator directory missing: acceptance/fake-evaluator"]})
+        return 2
     with tarfile.open(args.out, "w", format=tarfile.GNU_FORMAT) as tf:
         _add_dir(tf, args.orch_dir, "orch/")
         for sub in ("fake-supervisor", "fake-evaluator", "mock-agent"):

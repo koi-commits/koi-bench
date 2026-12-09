@@ -75,6 +75,22 @@ with tempfile.TemporaryDirectory() as tmp:
     with tarfile.open(os.path.join(tmp, "p3.tar")) as tf:
         d3 = {m.name: tf.extractfile(m).read() for m in tf if m.isfile()}
     check("F3 without fake_evaluator the script is the empty object", d3.get("fake_eval_script.json") == b"{}", d3.get("fake_eval_script.json"))
+# scenario-pack must fail, not silently skip, when acceptance/fake-evaluator is missing
+with tempfile.TemporaryDirectory() as tmp:
+    suite = os.path.join(tmp, "suite"); os.makedirs(os.path.join(suite, "acceptance", "fake-supervisor"))
+    orch = os.path.join(tmp, "orch"); os.makedirs(orch); open(os.path.join(orch, "kb.py"), "w").write("import sys")
+    scn = os.path.join(tmp, "scenario.json"); json.dump(sc(), open(scn, "w")); pack = os.path.join(tmp, "p.tar")
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = E.cmd_scenario_pack(types.SimpleNamespace(scenario=scn, suite_dir=suite, orch_dir=orch, out=pack))
+    r = json.loads(buf.getvalue())
+    check("F3 scenario-pack exits non-zero when acceptance/fake-evaluator is missing", rc not in (0, None) and r.get("ok") is False, (rc, r))
+    check("F3 the error names the missing directory and no package is written", "fake-evaluator" in json.dumps(r) and not os.path.exists(pack), r)
+    os.makedirs(os.path.join(suite, "acceptance", "fake-evaluator"))
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = E.cmd_scenario_pack(types.SimpleNamespace(scenario=scn, suite_dir=suite, orch_dir=orch, out=pack))
+    check("F3 an empty but present fake-evaluator directory is accepted by pack (content is PR2's concern)", rc == 0 and os.path.exists(pack), rc)
 # F8 on the real repository layout: the members under suite/fake-evaluator/ are exactly the repo's directory contents
 with tempfile.TemporaryDirectory() as tmp:
     orch = os.path.join(tmp, "orch"); os.makedirs(orch); open(os.path.join(orch, "kb.py"), "w").write("import sys")
@@ -182,6 +198,34 @@ check("F7 all three defects at once are all reported", sum(x.startswith("O3 ") f
 check("F7 oracle does not raise on a malformed verification entry", orc(job(verifications=["x", None, 5]))["violations"] == ["O3 promotion without passing verification (final#0)"])
 check("F7 oracle called without a registration map treats every evaluator as unregistered",
       not E.oracle({"jobs": [job()]}, CAS)["ok"])
+# attempt binding (ChatGPT review of PR 46): the promotion's attempt_id must be a non-empty string naming an attempt of the same job
+def drop(d, k):
+    d = dict(d); d.pop(k, None); return d
+def bound(label, j, registered=None):
+    r = orc(j, registered)
+    v = r["violations"]
+    check("F7 attempt binding: %s -> O3 violation and O6 violation" % label,
+          not r["ok"] and any(x.startswith("O3 promotion attempt_id") for x in v) and any(x.startswith("O6 ") for x in v)
+          and all(x.startswith(("O3 ", "O6 ")) for x in v), r)
+good_p, good_v = job()["promotions"][0], job()["verifications"][0]
+bound("attempt_id deleted from both promotion and verification", job(promotions=[drop(good_p, "attempt_id")], verifications=[drop(good_v, "attempt_id")]))
+bound("attempt_id null on both sides (None == None must not match)", job(promotions=[dict(good_p, attempt_id=None)], verifications=[dict(good_v, attempt_id=None)]))
+bound("attempt_id empty string on both sides", job(promotions=[dict(good_p, attempt_id="")], verifications=[dict(good_v, attempt_id="")]))
+bound("attempt_id deleted from the promotion only", job(promotions=[drop(good_p, "attempt_id")]))
+bound("same nonexistent attempt_id on both sides", job(promotions=[dict(good_p, attempt_id="att-ghost")], verifications=[dict(good_v, attempt_id="att-ghost")]))
+for label, v in (("number", 7), ("list", ["att-1"]), ("bool", True), ("dict", {"a": 1})):
+    bound("attempt_id of type %s" % label, job(promotions=[dict(good_p, attempt_id=v)], verifications=[dict(good_v, attempt_id=v)]))
+other = job(job_id="job-000002")
+other["attempts"][0]["attempt_id"] = "att-2"
+cross = job(promotions=[dict(good_p, attempt_id="att-2")], verifications=[dict(good_v, attempt_id="att-2")])
+r = E.oracle({"jobs": [cross, other]}, CAS, {"job-000001": EV, "job-000002": EV})
+check("F7 attempt binding: promotion pointing at another job's attempt -> O3 and O6 violations",
+      not r["ok"] and any(x.startswith("O3 promotion attempt_id") for x in r["violations"]) and any(x.startswith("O6 ") for x in r["violations"]), r)
+check("F7 attempt binding: the consistent job in the same status is not blamed", not any("job-000002" in x for x in r["violations"]))
+check("F7 attempt binding: a valid promotion still passes next to the others", orc(job())["ok"] is True)
+r = orc(job(verifications=[dict(good_v, attempt_id=None)]))
+check("F7 verification attempt_id None does not match the valid promotion attempt", r["violations"] == ["O3 promotion without passing verification (final#0)"], r)
+
 # O7 through the oracle
 for cat, want in (("infra_crash", True), ("bogus_category", False)):
     a = job()["attempts"][0]; a["failure_category"] = cat
