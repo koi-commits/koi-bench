@@ -21,5 +21,16 @@ check("allowlisted WARN (R01 degraded)", ev([{"id": "R01-systemd", "result": "WA
 check("non-required critical FAIL blocks", ev([{"id": "a", "result": "PASS"}, {"id": "B-x", "result": "FAIL", "critical": True}], ["a"]), "FAIL")
 check("non-required info WARN ok", ev([{"id": "a", "result": "PASS"}, {"id": "N01-80", "result": "WARN", "critical": False}], ["a"]), "PASS")
 check("non-required info FAIL ok (C08 handled by condition4)", ev([{"id": "a", "result": "PASS"}, {"id": "C08-x", "result": "FAIL", "critical": False}], ["a"]), "PASS")
+# S01: non-string result values (unhashable or not) must fail closed without raising
+for label, value in [("list", ["PASS"]), ("dict", {"PASS": 1}), ("None", None), ("int", 1)]:
+    try:
+        got = ev([{"id": "required", "result": value}], ["required"])
+    except Exception as e:  # noqa: BLE001
+        got = ("RAISED", type(e).__name__)
+        fails += 1
+        print("FAIL result is %s  -> raised %s" % (label, type(e).__name__))
+        continue
+    check("result is %s fails closed" % label, got, "FAIL")
+    check("result is %s reports unknown_result" % label, ("FAIL" if "unknown_result:required" in got[1] else "?", got[1]), "FAIL")
 print("FAILS", fails)
 sys.exit(1 if fails else 0)

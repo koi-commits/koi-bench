@@ -15,6 +15,7 @@ under that agent's uid (setpriv); all parsing happens in kb-evaltool as kb-eval.
   secret-fp                                          refresh secret fingerprints for kb-evaltool (hashes only)
   halt                                               stop every kb unit, write the HALT marker
   _mark    <attempt|evalrun> <started|stopped> <id>  internal: ExecStartPre=+ / ExecStopPost=+
+  _halt-check                                        internal: ExecStartPre=+, exit 3 if the HALT marker exists, else 0
 Exit: 0 ok, 2 invalid request, 3 refused (exists / already launched / busy), 4 unclean, 5 limit, 6 error.
 """
 import fcntl
@@ -226,6 +227,7 @@ def cmd_launch(aid, adapter, timeout, mem):
                         "-p", "BindReadOnlyPaths=%s/codex-config.toml:%s/.codex/config.toml" % (POLICY, home)]
         cmd = ["systemd-run", "--quiet", "--collect", "--service-type=exec",
                "--unit=kb-attempt-" + aid, "--uid=" + user, "--gid=" + user,
+               "-p", "ExecStartPre=+%s _halt-check" % SELF,
                "-p", "ExecStartPre=+%s _mark attempt started %s" % (SELF, aid),
                "-p", "ExecStopPost=+%s _mark attempt stopped %s" % (SELF, aid),
                "-p", "RuntimeMaxSec=" + timeout, "-p", "TimeoutStopSec=15",
@@ -416,6 +418,7 @@ def cmd_sbx_run(rid, profile, timeout, mem, scratch_mb, subdir):
                    "--setenv", "LANG", "C.UTF-8", "--"] + PROFILES[profile]
             cmd = ["systemd-run", "--quiet", "--collect", "--wait", "--service-type=exec",
                    "--unit=kb-evalrun-" + rid, "--uid=" + SBX, "--gid=" + SBX,
+                   "-p", "ExecStartPre=+%s _halt-check" % SELF,
                    "-p", "ExecStartPre=+%s _mark evalrun started %s" % (SELF, rid),
                    "-p", "ExecStopPost=+%s _mark evalrun stopped %s" % (SELF, rid),
                    "-p", "RuntimeMaxSec=" + timeout, "-p", "TimeoutStopSec=10",
@@ -492,14 +495,63 @@ def cmd_secret_fp():
     emit({"ok": True, "fingerprints": len(lines)})
 
 
-def cmd_halt():
-    fsync_write(KB + "/HALT", str(time.time()).encode())
+def list_kb_units():
+    """(rows, errors): rows are (unit, active_state). A failed enumeration is an error, never an empty list."""
     r = subprocess.run(["systemctl", "list-units", "kb-attempt-*", "kb-evalrun-*", "--all", "--plain",
                         "--no-legend"], capture_output=True, text=True)
-    units = [line.split()[0] for line in r.stdout.splitlines() if line.strip()]
-    for u in units:
-        subprocess.run(["systemctl", "stop", u], capture_output=True)
-    emit({"halted": True, "stopped_units": units})
+    if r.returncode != 0:
+        return [], 1
+    rows = []
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if parts:
+            rows.append((parts[0], parts[2] if len(parts) > 2 else ""))
+    return rows, 0
+
+
+def halt_stop_all():
+    """(stopped, failures, enumeration_errors): a unit counts as stopped only if `systemctl stop` returned 0."""
+    rows, errors = list_kb_units()
+    stopped, failures = [], []
+    for u, _state in rows:
+        r = subprocess.run(["systemctl", "stop", u], capture_output=True)
+        (stopped if r.returncode == 0 else failures).append(u)
+    return stopped, failures, errors
+
+
+def cmd_halt():
+    # Two phases close the race with launch/sbx-run, which check HALT and register their unit under Lock:
+    # phase 1 (no lock) writes HALT and stops what exists, so a stuck lock holder cannot delay the halt;
+    # phase 2 takes the same Lock, which waits for any in-flight launch to finish registering (launch holds the
+    # Lock until systemd-run returns; sbx-run holds it for the whole run), then stops those units. Launches
+    # that start after phase 1 see HALT inside the Lock and refuse.
+    # The result is only "complete" if every enumeration succeeded, no stop failed and, after phase 2, no unit
+    # is still active.
+    # The HALT marker stays in place whatever the outcome; an incomplete halt exits 4 after printing the report.
+    fsync_write(KB + "/HALT", str(time.time()).encode())
+    phase1, fail1, err1 = halt_stop_all()
+    with Lock():
+        phase2, fail2, err2 = halt_stop_all()
+    rows, err3 = list_kb_units()
+    remaining = sorted(u for u, state in rows if state in ACTIVE_STATES)
+    errors = err1 + err2 + err3
+    stop_failures = sorted(set(fail1 + fail2))
+    # A failed stop is an anomaly that needs human review even if the unit is inactive by the time we look.
+    complete = errors == 0 and not remaining and not stop_failures
+    emit({"halt_marker": True, "complete": complete, "phase1": phase1, "phase2": phase2,
+          "stop_failures": stop_failures, "enumeration_errors": errors, "remaining": remaining,
+          "stopped_units": sorted(set(phase1 + phase2))})
+    if not complete:
+        die(4, "halt incomplete")
+    # Sentinel for the Windows host, which does not parse JSON: printed only here, on its own line, after the report.
+    sys.stdout.write("KB_HALT_COMPLETE\n")
+    sys.stdout.flush()
+
+
+def cmd_halt_check():
+    # Runs as ExecStartPre=+ before the unit's main process: takes no lock and reads nothing from agents.
+    if os.path.exists(KB + "/HALT"):
+        die(3, "halted")
 
 
 def cmd_mark(kind, what, rid):
@@ -546,6 +598,7 @@ def main(argv):
         "secret-fp": (0, lambda a: cmd_secret_fp()),
         "halt": (0, lambda a: cmd_halt()),
         "_mark": (3, lambda a: cmd_mark(a[0], a[1], a[2])),
+        "_halt-check": (0, lambda a: cmd_halt_check()),
     }
     if cmd not in table or len(args) != table[cmd][0]:
         die(2, "usage")
