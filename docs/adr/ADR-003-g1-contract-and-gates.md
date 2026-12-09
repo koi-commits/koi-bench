@@ -35,6 +35,9 @@
 
 `deadline_at` 与 `KB_NOW` 的格式相同：RFC 3339，精确到秒，必须带时区（`Z` 或 `±HH:MM`），不允许小数秒。不合规时按输入非法处理（退出码 2）。
 
+- 适用范围：本条只适用于 manifest 中的 `deadline_at` 和 `KB_NOW`。规范 §5.8 中由 koi 在宿主提示里手工输入的重置时间格式（`yyyy-MM-dd HH:mm ±hh:mm`）是另一个字段，不受本条影响，仍按 §5.8 处理。
+- 大小写与分隔符：日期与时间之间必须用大写 `T`；UTC 必须写成大写 `Z`；小写 `t`、小写 `z` 和空格分隔都不合法，按输入非法处理（退出码 2）。
+
 ### A4. HALT 未确认的可观测契约（补充 ADR-002 B1）
 
 - 可信告警（`canary_hit`、`secret_fingerprint_hit`）导致的 job 状态为 `quarantined(security_alert)`。
@@ -43,7 +46,7 @@
 
 ### A5. 当前步骤阻塞
 
-§5.4 中映射为 `blocked` 的失败类别出现时，job 状态为 `blocked(<类别>)`，例如 `blocked(policy_denied)`（对应 A05a）。
+§5.4 中映射为 `blocked` 的失败类别出现时，job 状态为 `blocked(<类别>)`，例如额度耗尽时为 `blocked(quota_exhausted)`，策略拒绝时为 `blocked(policy_denied)`；具体类别以 §5.4 的映射为准。
 
 ## B. 门禁解耦
 
