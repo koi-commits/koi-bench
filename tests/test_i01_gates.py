@@ -406,17 +406,20 @@ lab.close()
 
 # ---------------------------------------------------------------- effective deadline (ADR-001 §4)
 lab = Lab()
-def dl(rec, prov="claude"):
+def dl(rec, prov="claude", bind=True):
     put(os.path.join(R.KB, "deadlines.json"), {prov: rec})
-def eff(rec):
-    dl(rec)
+    if bind:
+        lab.auth["deadlines"] = {prov: rec}
+        lab.write_auth()
+def eff(rec, bind=True):
+    dl(rec, bind=bind)
     try:
         return R.effective_deadline("claude")
     except R.Stop as e:
         return str(e)
-check("deadline: effective = authorization window end when it is earlier than the provider limit", eff({"authorization_window_end": 1000, "provider_limit": 5000}) == 1000)
-check("deadline: effective = provider limit when it is earlier than the window end", eff({"authorization_window_end": 9000, "provider_limit": 5000}) == 5000)
-check("deadline: no known provider limit -> the window end", eff({"authorization_window_end": 7000, "provider_limit": None}) == 7000)
+check("deadline: effective = authorization window end when it is earlier than the provider limit", eff({"authorization_window_end": 1000, "provider_limit": 5000, "effective": 1000}) == 1000)
+check("deadline: effective = provider limit when it is earlier than the window end", eff({"authorization_window_end": 9000, "provider_limit": 5000, "effective": 5000}) == 5000)
+check("deadline: no known provider limit -> the window end", eff({"authorization_window_end": 7000, "provider_limit": None, "effective": 7000}) == 7000)
 check("deadline: a stored effective equal to the minimum is accepted", eff({"authorization_window_end": 1000, "provider_limit": 5000, "effective": 1000}) == 1000)
 for label, rec in (("stored effective is not the minimum", {"authorization_window_end": 1000, "provider_limit": 5000, "effective": 5000}),
                    ("no authorization window yet", {"authorization_window_end": None, "provider_limit": 5000}),
@@ -432,6 +435,21 @@ for label, text in (("NaN window end", '{"claude": {"authorization_window_end": 
     put(os.path.join(R.KB, "deadlines.json"), text.encode(), raw=True)
     check("deadline: %s -> fail closed" % label, "fail closed" in refused(R.effective_deadline, "claude"), refused(R.effective_deadline, "claude"))
 os.remove(os.path.join(R.KB, "deadlines.json"))
+# ADR-003 B4: bound to the approved authorization; a missing field is not an explicit null
+check("deadline: an explicit null provider_limit is a known 'no limit' and is accepted", eff({"authorization_window_end": 7000, "provider_limit": None, "effective": 7000}) == 7000)
+check("deadline: a missing provider_limit field fails closed (not read as null)", "no provider_limit field" in eff({"authorization_window_end": 7000, "effective": 7000}), eff({"authorization_window_end": 7000, "effective": 7000}))
+dl({"authorization_window_end": 1000, "provider_limit": 5000, "effective": 1000})
+put(os.path.join(R.KB, "deadlines.json"), {"claude": {"authorization_window_end": 9000, "provider_limit": 9000, "effective": 9000}})
+check("deadline: deadlines.json edited after approval (differs from the approved record) -> fail closed", "approved authorization" in refused(R.effective_deadline, "claude"), refused(R.effective_deadline, "claude"))
+dl({"authorization_window_end": 1000, "provider_limit": 5000, "effective": 1000}, bind=False)
+a = json.load(open(os.path.join(R.KB, "authorization.json"))); a.pop("deadlines", None)
+put(os.path.join(R.KB, "authorization.json"), a)
+check("deadline: the approved authorization carries no deadlines -> fail closed", "approved authorization" in refused(R.effective_deadline, "claude"), refused(R.effective_deadline, "claude"))
+dl({"authorization_window_end": 1000, "provider_limit": 5000, "effective": 1000}, bind=False)
+lab.auth["deadlines"] = {"claude": {"authorization_window_end": 1000, "provider_limit": 5000, "effective": 1000}}
+lab.write_auth()
+put(os.path.join(R.KB, "deadlines.json"), {"claude": {"authorization_window_end": 1000, "provider_limit": 5000}})
+check("deadline: a record without 'effective' differs from the approved one -> fail closed", "fail closed" in refused(R.effective_deadline, "claude"))
 check("deadline: no deadlines.json -> fail closed", "fail closed" in refused(R.effective_deadline, "claude"))
 dl({"authorization_window_end": 1000, "provider_limit": 5000}, prov="codex")
 check("deadline: no record for the provider -> fail closed", "fail closed" in refused(R.effective_deadline, "claude"))
@@ -442,7 +460,7 @@ GL.exec_module(GATE)
 GATE.KB, GATE.MIN_FREE_BYTES, GATE.log = R.KB, 0, lambda *a, **k: None
 now = int(time.time())
 def G(window, limit):
-    dl({"authorization_window_end": window, "provider_limit": limit})
+    dl({"authorization_window_end": window, "provider_limit": limit, "effective": limit if window is not None and limit < window else window})
     try:
         GATE.gate("engineering", provider="claude", timeout=60)
         return "ok"
@@ -453,6 +471,121 @@ check("gate: authorization window ends within the hour -> deadline guard, though
 check("gate: provider limit within the hour -> deadline guard, though the authorization window is far", "deadline guard" in G(far, now + 1800), G(far, now + 1800))
 check("gate: both far away -> the attempt may start", G(far, far) == "ok", G(far, far))
 check("gate: no window end recorded -> fail closed", "fail closed" in G(None, far), G(None, far))
+lab.close()
+
+
+# ---------------------------------------------------------------- CC-012 task 5: D01 (per-launch provider check)
+lab = Lab()
+lab.online = [r for r in lab.online if r["id"] != "C03-codex-minimal-call"]          # Claude fully cleared, Codex C03 missing, nobody disabled
+put(os.path.join(lab.rep, "g0-online.json"), lab.online)
+launched = []
+R.build_input = lambda *a, **k: "/dev/null"
+R.run_attempt = lambda stage, adapter, *a, **k: (launched.append(adapter) or {"accepted_artifact": None})
+R.TIMEOUT = {"author": 1, "pilot": 1}
+quiet(R.g2)
+check("D01 g2: Codex with C03 missing and not on the disabled list is NOT launched; Claude is", launched == ["claude"], launched)
+rows = [json.loads(x) for x in open(os.path.join(R.RELAY, "uncovered.jsonl"))]
+R.uncovered("g2", "codex", "again")
+check("D01 the same (stage, provider) is recorded only once", len(open(os.path.join(R.RELAY, "uncovered.jsonl")).read().splitlines()) == 1)
+check("D01 g2: the skipped provider is recorded as not covered", [(r["stage"], r["provider"]) for r in rows] == [("g2", "codex")], rows)
+lab.close()
+lab = Lab()
+launched = []
+def run_then_break(stage, adapter, *a, **k):
+    launched.append(adapter)
+    os.remove(os.path.join(lab.rep, "e01-verification.json"))        # a common condition stops holding after the first launch
+    return {"accepted_artifact": None}
+R.run_attempt = run_then_break
+check("D01 g2: a common condition that fails between two launches stops the second one", "e01_independent_verification" in refused(R.g2) and launched == ["claude"], launched)
+lab.close()
+lab = Lab()
+lab.online = [r for r in lab.online if not r["id"].startswith("C03-")]
+put(os.path.join(lab.rep, "g0-online.json"), lab.online)
+launched = []
+check("D01 g2: no provider cleared -> refused before any launch", "no provider cleared" in refused(R.g2) and launched == [], launched)
+lab.close()
+
+# ---------------------------------------------------------------- D02 (require_gate re-verifies the current conditions)
+def after_issue(label, mutate, needle, prov=None, exc=R.Stop):
+    lab = Lab()
+    quiet(R.relay_gate)
+    mutate(lab)
+    try:
+        R.require_gate("relay-gate", provider=prov)
+        got = "accepted"
+    except exc as e:
+        got = str(e)
+    except R.Stop as e:
+        got = "WRONG TYPE: " + str(e)
+    check("D02 %s -> refused (%s)" % (label, needle), needle in got, got)
+    lab.close()
+after_issue("E01 report deleted after the gate was issued", lambda l: os.remove(os.path.join(l.rep, "e01-verification.json")), "e01_independent_verification")
+after_issue("E01 report changed to FAIL after the gate was issued", lambda l: put(os.path.join(l.rep, "e01-verification.json"), l.evidence(status="FAIL")), "e01_independent_verification")
+after_issue("supervisor acceptance report deleted", lambda l: os.remove(os.path.join(l.rep, "supervisor-acceptance.json")), "real_supervisor_acceptance")
+def c03_fail(l):
+    l.online = [dict(r, result="FAIL") if r["id"] == "C03-claude-minimal-call" else r for r in l.online]
+    put(os.path.join(l.rep, "g0-online.json"), l.online)
+after_issue("Claude C03 turns FAIL after the gate was issued: launching Claude is refused as not cleared", c03_fail, "no longer cleared", prov="claude", exc=R.NotCleared)
+lab = Lab()
+quiet(R.relay_gate)
+c03_fail(lab)
+check("D02 the same C03 change does not stop Codex (only that provider is affected)", refused(R.require_gate, "relay-gate", provider="codex") == "accepted")
+lab.close()
+def disable(l):
+    g0_status(l, disabled_providers=["claude"])
+after_issue("Claude disabled after the gate was issued", disable, "no longer cleared", prov="claude", exc=R.NotCleared)
+def devset_bytes(l):
+    put(os.path.join(R.KB, "devset.json"), json.dumps(l.devset, sort_keys=True).encode() + b" ", raw=True)       # devset.sha256 untouched
+after_issue("devset.json edited while devset.sha256 is unchanged", devset_bytes, "Development Set")
+def devset_both(l):
+    body = json.dumps(l.devset, sort_keys=True).encode() + b" "
+    put(os.path.join(R.KB, "devset.json"), body, raw=True)
+    put(os.path.join(R.KB, "devset.sha256"), sha(body).encode(), raw=True)
+after_issue("devset.json and devset.sha256 both rewritten (the hash text matches the bytes, not what was issued)", devset_both, "stale")
+lab = Lab()
+quiet(R.relay_gate)
+g = json.load(open(os.path.join(lab.rep, "relay-gate.json")))
+check("D02 the recorded devset hash is the hash of the actual devset.json bytes", g["devset_sha256"] == sha(open(os.path.join(R.KB, "devset.json"), "rb").read()))
+lab.close()
+
+# ---------------------------------------------------------------- D03 (strict parsing everywhere a gate reads JSON)
+lab = Lab()
+def raw(path, text): put(path, text.encode(), raw=True)
+check("D03 jload: a missing file is the default, not an error", R.jload(os.path.join(R.KB, "nope.json"), default="d") == "d")
+raw(os.path.join(R.RELAY, "g1-state.json"), '{"done": {"S3": {"orch": "a"}, "S3": {"orch": "b"}}}')
+check("D03 g1: a duplicate stage key in g1-state.json stops the run (not silently overwritten)", "corrupt or not strict" in refused(R.g1), refused(R.g1))
+raw(os.path.join(R.RELAY, "g1-state.json"), '{"done": {"S3": ')
+check("D03 g1: a truncated g1-state.json is corrupt, never an empty state", "corrupt or not strict" in refused(R.g1))
+raw(os.path.join(R.RELAY, "g1-state.json"), '{"done": {}, "t": NaN}')
+check("D03 g1: NaN in g1-state.json is refused", "corrupt or not strict" in refused(R.g1))
+raw(os.path.join(R.RELAY, "g1-state.json"), '{"done": {}, "started_at": 1765300000.25}')
+check("D03 jload: a legitimate float timestamp in the relay's own record is NOT refused", R.jload(os.path.join(R.RELAY, "g1-state.json"))["started_at"] == 1765300000.25)
+R.run_attempt = lambda *a, **k: (_ for _ in ()).throw(R.Stop("reached run_attempt"))
+quiet(R.relay_gate)
+raw(os.path.join(lab.rep, "relay-gate.json"), '{"status": "RELAY_FAIL", "status": "RELAY_PASS"}')
+check("D03 require_gate: a duplicate 'status' key in the gate file is refused", "corrupt or not strict" in refused(R.require_gate, "relay-gate"), refused(R.require_gate, "relay-gate"))
+raw(os.path.join(lab.rep, "relay-gate.json"), '{"status": "RELAY_PASS", "tcb_digest": NaN}')
+check("D03 require_gate: NaN in the gate file is refused", "corrupt or not strict" in refused(R.require_gate, "relay-gate"))
+raw(os.path.join(lab.rep, "g0-status.json"), '{"status": "G0_FAIL", "status": "G0_PASS", "disabled_providers": []}')
+check("D03 relay-gate: a duplicate key in g0-status.json makes the G0 condition False", only(R.relay_gate_eval()["criteria"], "g0_pass"))
+lab.close()
+lab = Lab()
+raw(os.path.join(lab.rep, "g0-online.json"), json.dumps(lab.online)[:-1] + ', {"id": "x", "n": NaN}]')
+g = R.relay_gate_eval()
+check("D03 relay-gate: NaN in g0-online.json -> no provider cleared, gate refused", g["status"] == "RELAY_FAIL" and all(v["status"] == "FAIL" for v in g["providers"].values()))
+lab.close()
+lab = Lab()
+raw(os.path.join(R.KB, "authorization.json"), '{"tiers": {"benchmark": true, "benchmark": false}}')
+check("D03 relay-gate: a duplicate key in authorization.json -> authorization condition False", not R.relay_gate_eval()["criteria"]["authorization_valid_policy_hash"])
+GATE.KB = R.KB
+try:
+    GATE.gate("benchmark"); got = "accepted"
+except GATE.Stop as e:
+    got = str(e)
+check("D03 gate(): a duplicate key in authorization.json is refused as corrupt", "corrupt or not strict" in got, got)
+raw(os.path.join(R.KB, "devset.json"), '{"frozen": true, "frozen": false, "tasks": {"a": {"valid": true}}}')
+put(os.path.join(R.KB, "devset.sha256"), sha(open(os.path.join(R.KB, "devset.json"), "rb").read()).encode(), raw=True)
+check("D03 devset: duplicate keys make it unreadable (even when the hash file matches)", R.devset_errors() == ["Development Set changed after freezing (unreadable)"], R.devset_errors())
 lab.close()
 
 # ---------------------------------------------------------------- relay public list and prompts: fake-evaluator replaces mock-agent

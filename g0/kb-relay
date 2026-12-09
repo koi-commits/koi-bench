@@ -51,6 +51,10 @@ class Stop(Exception):
     pass
 
 
+class NotCleared(Stop):
+    """One provider is not cleared; the other provider and the common conditions are unaffected (ADR-003 B1, B2)."""
+
+
 # ------------------------------------------------------------------ plumbing
 def now():
     return time.time()
@@ -75,11 +79,17 @@ def log(event, **kw):
 
 
 def jload(path, default=None):
+    """Missing file -> default. Corrupt or non-strict JSON (syntax error, duplicate key, NaN/Infinity) -> Stop: it is never read as
+    an empty state or as a pass. Ordinary floats (timestamps in the relay's own records) are fine."""
     try:
         with open(path, "rb") as f:
-            return json.loads(f.read())
+            raw = f.read()
     except FileNotFoundError:
         return default
+    try:
+        return json.loads(raw, object_pairs_hook=_no_dup, parse_constant=_no_const)
+    except ValueError as e:
+        raise Stop("%s is corrupt or not strict JSON (%s)" % (path, e))
 
 
 def sup(*args, stdin_path=None):
@@ -178,13 +188,19 @@ def effective_deadline(provider):
     rec = recs.get(provider) if isinstance(recs, dict) else None
     if not isinstance(rec, dict):
         raise Stop("no valid deadline record for %s (fail closed)" % provider)
+    if "provider_limit" not in rec:                     # a missing field is not the same as an explicit null (no known limit)
+        raise Stop("deadline record for %s has no provider_limit field (fail closed)" % provider)
+    bound = strict_jload(KB + "/authorization.json", floats=False)
+    bound = (bound.get("deadlines") or {}).get(provider) if isinstance(bound, dict) and isinstance(bound.get("deadlines"), dict) else None
+    if rec != bound:                                    # ADR-003 B4: the times must be the ones koi approved (they are inside the policy_hash)
+        raise Stop("deadline record for %s differs from the approved authorization (fail closed)" % provider)
     win, lim = rec.get("authorization_window_end"), rec.get("provider_limit")
     if not _num(win):
         raise Stop("no authorization window end for %s (fail closed)" % provider)
     if lim is not None and not _num(lim):
         raise Stop("invalid provider usage limit for %s (fail closed)" % provider)
     eff = win if lim is None else min(win, lim)
-    if "effective" in rec and rec["effective"] != eff:
+    if rec.get("effective") != eff:
         raise Stop("effective deadline for %s is not min(authorization window, provider limit) (fail closed)" % provider)
     return eff
 
@@ -204,11 +220,14 @@ def canon(obj):
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
 
 
-def strict_jload(path):
-    """None for a missing, unreadable or non-strict (duplicate keys, NaN, floats) file: gates never trust half-parsed input."""
+def strict_jload(path, floats=True):
+    """None for a missing, unreadable or non-strict (duplicate keys, NaN, and floats unless floats=True) file: a gate condition
+    that reads it is then False. Gates never trust half-parsed input. Missing and corrupt are both None here on purpose: a gate
+    condition is False either way, whereas jload (state and records) stops on a corrupt file."""
     try:
         with open(path, "rb") as f:
-            return json.loads(f.read(), object_pairs_hook=_no_dup, parse_constant=_no_const, parse_float=_no_float)
+            return json.loads(f.read(), object_pairs_hook=_no_dup, parse_constant=_no_const,
+                              **({} if floats else {"parse_float": _no_float}))
     except (OSError, ValueError):
         return None
 
@@ -253,6 +272,15 @@ def tcb_digest_or_stop():
     return tcb_digest(snap)
 
 
+def devset_actual_hash():
+    """SHA-256 of the bytes of devset.json as they are now (not the text of devset.sha256), or None."""
+    try:
+        with open(KB + "/devset.json", "rb") as f:
+            return sha_hex(f.read())
+    except OSError:
+        return None
+
+
 def devset_errors():
     """Empty list = a frozen, unchanged Development Set whose tasks all passed their self-test."""
     try:
@@ -263,7 +291,7 @@ def devset_errors():
     except OSError:
         return ["pilot requires a frozen Development Set (run g2 first)"]
     try:
-        devset = json.loads(body)
+        devset = json.loads(body, object_pairs_hook=_no_dup, parse_constant=_no_const)
     except ValueError:
         return ["Development Set changed after freezing (unreadable)"]
     if sha_hex(body) != frozen_hash or not isinstance(devset, dict) or devset.get("frozen") is not True:
@@ -276,10 +304,10 @@ def devset_errors():
 
 def auth_state(tier):
     """(approved and unchanged since approval, policy_hash). Same rules as gate(), without raising."""
-    auth = jload(KB + "/authorization.json") or {}
     try:
+        auth = jload(KB + "/authorization.json") or {}
         current = compute_policy_hash(KB + "/authorization.json")
-    except (ValueError, OSError):
+    except (ValueError, OSError, Stop):
         return False, None
     approval = auth.get("approval") or {}
     ok = auth.get("tiers", {}).get(tier) is True and approval.get("approved_by") == "koi" and approval.get("policy_hash") == current
@@ -289,7 +317,7 @@ def auth_state(tier):
 def evidence_ok(name, digest):
     """reports/<name>.json from another ticket (I02: supervisor-acceptance, I03/E01: e01-verification). Interface:
     {"schema_version": "0.1", "status": "PASS", "tcb_digest": "<digest of the TCB it was produced against>"}."""
-    ev = strict_jload(KB + "/reports/%s.json" % name)
+    ev = strict_jload(KB + "/reports/%s.json" % name, floats=False)
     return isinstance(ev, dict) and set(ev) == EVIDENCE_KEYS and ev["schema_version"] == "0.1" and ev["status"] == "PASS" \
         and ev["tcb_digest"] == digest
 
@@ -327,7 +355,10 @@ def relay_gate_eval(skip_devset=False):
               "trusted_environment_intact": not terrs}
     if skip_devset:
         del common["devset_frozen_and_selftested"]
-    auth = jload(KB + "/authorization.json") or {}
+    try:
+        auth = jload(KB + "/authorization.json") or {}
+    except Stop:
+        auth = {}
     c4 = g0.get("condition4") if isinstance(g0.get("condition4"), dict) else {}
     disabled = set(auth.get("disabled_providers", [])) | set(g0.get("disabled_providers", []))
     providers = {}
@@ -335,12 +366,7 @@ def relay_gate_eval(skip_devset=False):
         crit = {"c01_c08_all_pass": c01_c08_pass(p, online), "not_disabled": p not in disabled and c4.get(p) == "PASS"}
         providers[p] = {"status": "PASS" if all(crit.values()) else "FAIL", "criteria": crit}
     ok = all(common.values()) and any(v["status"] == "PASS" for v in providers.values())
-    devset_h = None
-    try:
-        with open(KB + "/devset.sha256") as f:
-            devset_h = f.read().strip()
-    except OSError:
-        pass
+    devset_h = devset_actual_hash()
     return {"gate": "relay-gate", "status": "RELAY_PASS" if ok else "RELAY_FAIL", "criteria": common, "providers": providers,
             "tcb_digest": digest, "tcb_files": snap, "policy_hash": policy, "devset_sha256": devset_h, "generated_at": now()}
 
@@ -358,8 +384,8 @@ def require_gate(name, provider=None):
     want = {"relay-gate": "RELAY_PASS", "g1-gate": "G1_PASS"}[name]
     try:
         g = jload(KB + "/reports/%s.json" % name)
-    except ValueError:
-        g = None
+    except Stop:
+        raise Stop("%s has not passed: the gate file is corrupt or not strict JSON" % name)
     if not isinstance(g, dict) or g.get("status") != want:
         raise Stop("%s has not passed (%s)" % (name, want))
     snap, errs = tcb_snapshot()
@@ -370,16 +396,32 @@ def require_gate(name, provider=None):
     if name == "relay-gate":
         if g.get("policy_hash") != auth_state("benchmark")[1]:
             raise Stop("relay-gate is stale: authorization changed since it was issued; rerun it")
-        try:
-            with open(KB + "/devset.sha256") as f:
-                devset_h = f.read().strip()
-        except OSError:
-            devset_h = None
-        if g.get("devset_sha256") != devset_h:
+        live = relay_gate_eval()                    # nothing is trusted from the cache: every condition is judged again now
+        if g.get("devset_sha256") != live["devset_sha256"]:
             raise Stop("relay-gate is stale: Development Set changed since it was issued; rerun it")
-        if provider and (g.get("providers", {}).get(provider) or {}).get("status") != "PASS":
-            raise Stop("provider %s is not cleared by relay-gate" % provider)
+        bad = sorted(k for k, v in live["criteria"].items() if not v)
+        if bad:
+            raise Stop("relay-gate conditions no longer hold: " + ", ".join(bad))
+        if provider and ((g.get("providers") or {}).get(provider) or {}).get("status") != "PASS":
+            raise NotCleared("provider %s is not cleared by relay-gate" % provider)
+        if provider and live["providers"][provider]["status"] != "PASS":
+            raise NotCleared("provider %s is no longer cleared (C01-C08 or disabled status changed)" % provider)
     return g
+
+
+def uncovered(stage, provider, reason):
+    """A provider that is not cleared is skipped and recorded as not covered (ADR-003 B1, B2)."""
+    path = RELAY + "/uncovered.jsonl"
+    if os.path.exists(path):                       # one row per (stage, provider): a Pilot loop must not repeat it for every task
+        for line in open(path, "rb"):
+            r = json.loads(line)
+            if (r["stage"], r["provider"]) == (stage, provider):
+                return
+    log("uncovered", stage=stage, provider=provider, reason=reason)
+    with open(path, "ab") as f:
+        f.write((json.dumps({"stage": stage, "provider": provider, "reason": reason, "at": now()}, sort_keys=True) + "\n").encode())
+        f.flush()
+        os.fsync(f.fileno())
 
 
 # ------------------------------------------------------------------ inputs and CAS
@@ -919,11 +961,19 @@ def g2():
     bad = sorted(k for k, v in pre["criteria"].items() if not v)
     if bad or pre["status"] != "RELAY_PASS":
         raise Stop("G2 requires the relay conditions: %s" % (", ".join(bad) or "no provider cleared"))
+    os.makedirs(RELAY, mode=0o700, exist_ok=True)
     state = jload(RELAY + "/g2-state.json") or {"tasks": {}, "authored": {}}
     text = ("在 tasks/<task_id>/ 下编写 3 个 §8.3 格式的 Development Set 任务包（结构孪生，禁止使用真实私有数据）。"
             "每个任务必须附参考正确解与至少一个错误解。")
     for adapter, role in (("claude", "claude-code"), ("codex", "codex")):
         if adapter in state["authored"]:
+            continue
+        live = relay_gate_eval(skip_devset=True)         # "at least one provider cleared" only starts the stage: check THIS launch
+        badc = sorted(k for k, v in live["criteria"].items() if not v)
+        if badc:
+            raise Stop("G2 requires the relay conditions: %s" % ", ".join(badc))
+        if live["providers"][adapter]["status"] != "PASS":
+            uncovered("g2", adapter, "provider not cleared by C01-C08 or disabled")
             continue
         a = run_attempt("g2", adapter, build_input("g2", role, text), TIMEOUT["author"], "benchmark", large=True)
         state["authored"][adapter] = a.get("accepted_artifact")
@@ -999,7 +1049,11 @@ def pilot(repeats=1):
             for rep_i in range(repeats):
                 if (key, adapter, rep_i) in done:
                     continue
-                require_gate("relay-gate", provider=adapter)
+                try:
+                    require_gate("relay-gate", provider=adapter)
+                except NotCleared as e:
+                    uncovered("pilot", adapter, str(e))
+                    continue
                 inp = os.path.join(RELAY, "inputs", "pilot-%s.tar" % secrets.token_hex(4))
                 with tarfile.open(inp, "w", format=tarfile.GNU_FORMAT) as tf:
                     add_bytes(tf, ".kb/task.md", (open(SPEC + "/prompts/pilot.md").read() + "\n\n" + prompt).encode())

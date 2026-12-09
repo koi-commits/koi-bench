@@ -223,6 +223,8 @@ if ($Stage -eq 'Authorize') {
         'for their own provider API; ~/.claude.json persists between attempts; server-side memory is unverifiable.')
     PutFile '/var/lib/kb/deadlines.json' ($newDl | ConvertTo-Json -Depth 4)
     $auth | Add-Member -NotePropertyName authorization_window_raw -NotePropertyValue $win.raw -Force
+    # ADR-003 B4: the approved times live inside authorization.json (so inside the policy_hash); kb-relay compares deadlines.json to them
+    $auth | Add-Member -NotePropertyName deadlines -NotePropertyValue $newDl -Force
     $auth.tiers.$Tier = $true
     $auth.approval = $null
     SaveAuth $auth
