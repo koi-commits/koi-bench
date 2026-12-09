@@ -54,7 +54,7 @@ A01（`tests/scenario.json`）是历史正对照，**豁免**"显式写出 limit
 
 ### A6. confirm-findings 接口错误的归属
 
-confirm-findings 的接口错误（包括 `review_artifact_hash`、`target_artifact_hash` 绑定不符），`failure_category=unclassified` 记录在**被确认的那个审查 attempt** 上，即提交该审查产物的 reviewer attempt，不追溯改写 builder 的记录。场景按角色定位该 attempt，不依赖 attempt 在数组中的下标。
+confirm-findings 的接口错误（包括 `review_artifact_hash`、`target_artifact_hash` 绑定不符），`failure_category=unclassified` 记录在**被确认的那个审查 attempt** 上，即提交该审查产物的 reviewer attempt，不追溯改写 builder 的记录。为了让场景能确定地定位该 attempt：`status --json` 中每个 job 的 `attempts` 数组**按创建顺序升序排列**，每个 attempt 都带有 `role` 字段，取值与 §4.2 的角色一致（`builder`、`reviewer`）。规范 §6.2 的 attempt 字段里只有 `stage`，没有 `role`，所以 `role` 是 **ADR-003 新增**的字段。场景用"下标 + `role` 同时断言"：脚本序列确定时 attempt 的位置确定，下标猜错时 `role` 断言本身就会失败，不会误判合规实现。
 
 ## C. job 状态的合法集合
 
