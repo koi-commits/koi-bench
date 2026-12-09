@@ -1,4 +1,4 @@
-"""koi-bench backlog v1.3 -- single source of truth. Edit here, then run tools/gen_backlog.py.
+"""koi-bench backlog v1.4 -- single source of truth. Edit here, then run tools/gen_backlog.py.
 Changes to this file go through a PR like any other change (CONTRIBUTING.md)."""
 
 MILESTONES = [
@@ -126,6 +126,8 @@ ISSUES = [
              "`status --json` 满足规范 §6.2 字段",
              "`job_id` 在全部 `request_key` 之间唯一：同一 `job_id` 对应不同 `request_key` 时拒绝",
              "登记与状态写入在 rename 之后 fsync 目录",
+             "时间解析不依赖 `datetime.fromisoformat` 对小数秒位数的行为（Python 3.11 之前它对小数秒位数敏感）；按 ADR-003 A3 的严格格式（RFC 3339、精确到秒、带时区、仅大写 `T` 与 `Z`、不含小数秒）解析，并有对应测试",
+             "写明并实现 `orchestrator/` 到交付物根目录 `kb.py` 的映射（目前未定义；O08 按交付物根目录的 `kb.py` 运行），映射有测试",
          ]),
     dict(key="O03", ms="M2", title="Fake supervisor、fake evaluator 与 null-stub（含验收设施更新）",
          labels=["area:orchestrator", "priority:P0", "role:acceptance", "tcb"], deps=["P02"],
@@ -182,6 +184,8 @@ ISSUES = [
              "CI 运行全部 public 场景与已揭示的 holdout；结果绑定被测 commit、套件哈希、判定代码哈希",
              "输出机器可读结果：每场景 verdict、oracle 结果；性质分为 VERIFIED_BY_TRUSTED_ORACLE / SCENARIO_ASSERTED_ONLY",
              "未通过或有争议的项不标 VERIFIED；\"编排器 + 真实 supervisor\" 固定为 NOT_STARTED",
+             "O03 后续（O03 已关闭，登记于此）：独立校验器 `v_inspect` 校验 `claim` 的内部取值；补上 #54 的两条 advisory：子进程实际收到两个超时环境变量的测试（不只是 mock `X.kb` 捕获参数），以及 job 状态正例使用独立硬编码的预期集合（不只遍历实现里的集合）",
+             "首次运行时收紧 O07 场景 A10：\"同一组违反重复出现\"的断言由 `blocked(unresolved_defect)` 或 `blocked(review_limit)` 收紧为 `blocked(unresolved_defect)`（ChatGPT 复审建议）",
          ]),
     # ------------------------------------------------------------------ M3
     dict(key="B01", ms="M3", title="任务包与运行记录数据契约",
@@ -210,6 +214,7 @@ ISSUES = [
              "报告运行数、通过数、首次通过、按维度结果、耗时、原生用量（缺失写 unavailable）、人工介入次数",
              "mismatch（附分子分母）、invalid_delivery、undeterminable、absent/malformed 分开统计",
              "不出现加权总分、排名或显著性结论；导出不含 claim 原文与原始 stdout",
+             "`uncovered.jsonl`（因 provider 未获准而跳过的 stage×provider，来自 I01）进入 `pilot_report`，报告中单列\"未覆盖\"，不与失败或通过混计",
          ]),
 ]
 
@@ -240,6 +245,10 @@ ISSUES += [
              "六个任务全部自检通过；生成 devset.json 与其 SHA-256",
              "mock 运行产生可复现的运行记录与 B04 报告（两次运行结果一致）",
              "明确声明：未做真实 Agent 评测；真实运行受 M4 门禁约束",
+             "已存在冻结记录（`devset.json` 与 `devset.sha256`）时，G2 重跑拒绝重新冻结，除非 koi 显式作废旧的冻结；有测试",
+             "已停用 provider 所编写任务的处理（技术负责人采纳副负责人意见，正式裁定）：**冻结前**，已停用的 provider 所编写的任务排除在 Development Set 之外并保留审计记录；报告中列出这些任务、排除原因和由此造成的覆盖缺口；它们不计入通过，也不计入失败；最低任务数量和自检标准不降低，数量不足时如实标为未完成或 BLOCKED",
+             "**冻结后**，不擅自改写 `devset.json` 及其哈希，保留历史记录，并在报告中写明这一事件的影响；只有 koi 显式作废旧的冻结后，才能重新冻结并重新绑定验收证据；不同任务集上的成绩不得混在一起比较",
+             "可信安全告警，或者风险尚未排除的情况，仍然按 HALT 和隔离规则处理；保留历史冻结记录，不代表可以继续使用有风险的产物",
          ]),
     # ------------------------------------------------------------------ M4
     dict(key="I01", ms="M4", title="Relay 门禁修订：分离 relay 实机门禁与编排器 G1 门禁（含 g1_report 缺陷）",
@@ -278,6 +287,7 @@ ISSUES += [
              "额度不足时按实际覆盖交付，未完成项保留为 NOT_STARTED/BLOCKED",
              "pilot 记录必须带 `run_id`；`contamination` 取值符合 B01 合同（不能是 \"see G0 C06\"）",
              "导出过滤（B01 合同 R23）；devset 哈希在 pilot 开始前重算（D18）；运行日志只追加（R22）；外部输入经 `loads_strict`（X04）",
+             "`pilot()` 第二次读取 `devset.json` 时也使用严格解析（重复键、NaN/Infinity、非有限数），并直接解析已校验哈希的那份字节（避免二次读取的 TOCTOU 窗口）；`uncovered.jsonl`、`pilot-results.jsonl` 等记录文件同样使用严格解析；有负例测试",
          ]),
     dict(key="I05", ms="M4", title="双 Agent 协作案例（2–3 个）",
          labels=["area:integration", "priority:P1", "needs:koi"], deps=["I04"],

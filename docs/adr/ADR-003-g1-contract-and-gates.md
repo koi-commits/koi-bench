@@ -68,7 +68,7 @@ confirm-findings 的接口错误（包括 `review_artifact_hash`、`target_artif
 | 状态 | 原因 | 出处 |
 |---|---|---|
 | `blocked` | `auth` | 规范 §5.4 第 295 行（`auth_error` → `blocked(auth)`） |
-| `blocked` | `quota_exhausted` | 规范 §5.4 第 293 行（当前步骤阻塞）；ADR-003 A5 |
+| `blocked` | `quota_exhausted` | 规范 §5.4 第 294 行（当前步骤阻塞）；ADR-003 A5 |
 | `blocked` | `policy_denied` | 规范 §5.4 第 298 行；ADR-003 A5 |
 | `blocked` | `deadline_guard` | 规范 §5.4 第 298 行 |
 | `blocked` | `unresolved_defect` | 规范 §5.5 第 307 行 |

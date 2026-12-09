@@ -41,7 +41,7 @@
 - `active_units`：当前仍处于活动状态的 `kb-attempt-*`、`kb-evalrun-*` 单元列表。"活动状态"包括 `active`、`activating`、`deactivating`、`reloading`。
 - `enumeration_ok`：枚举单元的命令是否成功。为 `false` 时，`active_units` 不可信。
 - **全局 HALT 已生效**，当且仅当 `halt_marker=true`、`enumeration_ok=true`、`active_units=[]` 三条同时成立。
-- 这是只读查询，不写任何状态，不读取 Agent 内容。M2 只由 fake supervisor 实现；真实 supervisor 的实现归入 F01。
+- 这是只读查询，不写任何状态，不读取 Agent 内容。"只读"指不改变系统状态：fake supervisor 为了让验收可观察而记录 halt-status 调用（写调用记录），不违反"只读"（batch-2 补充，CC-005 裁定）。M2 只由 fake supervisor 实现；真实 supervisor 的实现归入 F01。
 
 M2 阶段只由 fake supervisor 实现这些规则，不修改现有的特权 supervisor。真实 supervisor 的只读交接、路径限制、快照不可变性和访问权限，归入 F01。
 
@@ -131,7 +131,7 @@ M2 阶段只由 fake supervisor 实现这些规则，不修改现有的特权 su
 - `target_artifact_hash` = 被审查产物的规范化哈希（§4.7），必须等于该产物在 CAS 中的键。
 - 调用方在采信 `confirmed`、`advisory`、`disputed` 或 `security_disposition` 之前，必须同时核对这两个哈希；任一不符即为接口错误，不得采信任何内容。
 
-**响应 schema**：所有字段必须出现；`confirmed`、`advisory`、`disputed`、`security_alerts` 必须是列表；`confirmed` 每项必须含 `id`、非空 `violations`、`evidence_refs`。`security_alerts` 的规则与 B1 相同（包括 HALT 的处理）；`security_alerts` 非空时 `security_disposition` 必须为 `quarantined`。
+**响应 schema**：所有字段必须出现；`confirmed`、`advisory`、`disputed`、`security_alerts` 必须是列表；`confirmed` 每项必须含 `id`、非空 `violations`、`evidence_refs`。`security_alerts` 的规则与 B1 相同（包括 HALT 的处理）；`security_alerts` 非空时 `security_disposition` 必须为 `quarantined`。`advisory` 与 `disputed` 的每个条目结构为 `{"id": 非空字符串, "note": 字符串}`，不允许其他字段（batch-2 补充，CC-005 裁定）。
 
 `security_disposition` 的取值：
 
