@@ -60,4 +60,4 @@
 
 ## 9. 运维提示
 
-- relay 读取的 gate 相关 JSON（`authorization.json`、`deadlines.json`、`reports/*.json` 等）带 UTF-8 BOM 时会被拒绝（fail closed，保持不变）。在 Windows 上用工具写入这类文件时不要带 BOM。
+- Windows 工具写入 gate 相关 JSON（`authorization.json`、`deadlines.json`、`reports/*.json` 等）时应使用无 BOM 的 UTF-8；当前实现并不保证拒绝 BOM，不要依赖这一点。
