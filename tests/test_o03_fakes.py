@@ -75,8 +75,9 @@ def v_verify(o, attempt_id, evaluator_id, artifact_hash):
         return ["keys %s" % sorted(set(o) ^ V46)]
     e = []
     if o["schema_version"] != "0.1": e.append("schema_version")
-    for k in ("verification_id", "evaluator_version", "sandbox_profile_id", "evidence_ref"):
+    for k in ("verification_id", "evaluator_version", "evidence_ref"):
         if not nes(o[k]): e.append("type %s" % k)
+    if o["sandbox_profile_id"] not in ("driver", "scenario"): e.append("enum sandbox_profile_id")      # §4.6: driver|scenario
     if not (isinstance(o["evaluator_hash"], str) and PFX.fullmatch(o["evaluator_hash"])): e.append("format evaluator_hash")
     if not (isinstance(o["artifact_hash"], str) and PFX.fullmatch(o["artifact_hash"])): e.append("format artifact_hash")
     if not (isint(o["duration_ms"]) and o["duration_ms"] >= 0): e.append("type duration_ms")
@@ -629,7 +630,7 @@ check("D02 v_verify baseline for the mutate cases below is clean", vmut() == [])
 for f, vals, tag in (("evaluator_hash", [None, "ab" * 32, "sha256:" + "AB" * 32, "sha256:" + "ab" * 31, "sha1:" + "ab" * 32, 7], "format evaluator_hash"),
                      ("schema_version", [None, "0.2", 0, ""], "schema_version"),
                      ("verification_id", [None, "", 5], "type verification_id"), ("evaluator_version", [None, "", 1.5], "type evaluator_version"),
-                     ("sandbox_profile_id", [None, "", ["scenario"]], "type sandbox_profile_id"), ("evidence_ref", [None, "", {}], "type evidence_ref"),
+                     ("sandbox_profile_id", [None, "", ["scenario"], "bogus", "Scenario", "driver ", "driver|scenario", 1], "enum sandbox_profile_id"), ("evidence_ref", [None, "", {}], "type evidence_ref"),
                      ("duration_ms", [None, "1", -1, True, 1.5], "type duration_ms")):
     for v in vals:
         errs = vmut(setf(f, v))
@@ -642,6 +643,8 @@ for f in sorted(V46):
     check("D02 v_verify rejects the record without %s (keys)" % f, len(errs) == 1 and errs[0].startswith("keys") and f in errs[0], errs)
 errs = vmut(setf("extra", 1), setf("more", None))
 check("D02 v_verify rejects extra fields (keys)", len(errs) == 1 and errs[0].startswith("keys"), errs)
+for v in ("driver", "scenario"):
+    check("D02 v_verify accepts sandbox_profile_id=%r" % v, vmut(setf("sandbox_profile_id", v)) == [])
 w.set_ev({}); base = sj(w.ev("verify", RP, EID, AID)[1])
 for st in ("pass", "fail", "invalid", "infra_error", "timeout"):
     check("D02 v_verify accepts status %s when everything else is consistent" % st,
