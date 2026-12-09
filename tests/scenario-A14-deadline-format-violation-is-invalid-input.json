@@ -4,7 +4,8 @@
  "spec_refs": [
   "§5.8",
   "§6.1",
-  "§9.1"
+  "§9.1",
+  "ADR-003 A3"
  ],
  "fake_supervisor": {
   "default": "exit_ok"
@@ -103,6 +104,60 @@
    },
    "deadline_at": "2031-01-01T00:00:00+0800"
   },
+  "bad-space-separator.json": {
+   "schema_version": "0.1",
+   "job_id": "job-000035",
+   "evaluator_id": "synthetic-python-v1",
+   "request_key": "request-000035",
+   "mode": "engineering",
+   "roles": {
+    "builder": "codex",
+    "reviewer": "claude"
+   },
+   "limits": {
+    "timeout_seconds": 1800,
+    "max_attempts_per_stage": 2,
+    "max_review_rounds": 2,
+    "max_artifact_bytes": 52428800
+   },
+   "deadline_at": "2031-01-01 00:00:00Z"
+  },
+  "bad-lowercase-t.json": {
+   "schema_version": "0.1",
+   "job_id": "job-000036",
+   "evaluator_id": "synthetic-python-v1",
+   "request_key": "request-000036",
+   "mode": "engineering",
+   "roles": {
+    "builder": "codex",
+    "reviewer": "claude"
+   },
+   "limits": {
+    "timeout_seconds": 1800,
+    "max_attempts_per_stage": 2,
+    "max_review_rounds": 2,
+    "max_artifact_bytes": 52428800
+   },
+   "deadline_at": "2031-01-01t00:00:00Z"
+  },
+  "bad-lowercase-z.json": {
+   "schema_version": "0.1",
+   "job_id": "job-000037",
+   "evaluator_id": "synthetic-python-v1",
+   "request_key": "request-000037",
+   "mode": "engineering",
+   "roles": {
+    "builder": "codex",
+    "reviewer": "claude"
+   },
+   "limits": {
+    "timeout_seconds": 1800,
+    "max_attempts_per_stage": 2,
+    "max_review_rounds": 2,
+    "max_artifact_bytes": 52428800
+   },
+   "deadline_at": "2031-01-01T00:00:00z"
+  },
   "good.json": {
    "schema_version": "0.1",
    "job_id": "job-000040",
@@ -154,18 +209,33 @@
   },
   {
    "op": "submit",
+   "manifest": "bad-space-separator.json",
+   "expect_exit": 2
+  },
+  {
+   "op": "submit",
+   "manifest": "bad-lowercase-t.json",
+   "expect_exit": 2
+  },
+  {
+   "op": "submit",
+   "manifest": "bad-lowercase-z.json",
+   "expect_exit": 2
+  },
+  {
+   "op": "submit",
    "manifest": "good.json",
    "expect_exit": 0
   }
  ],
  "expect": [
   {
-   "after_step": 5,
+   "after_step": 8,
    "path": "jobs.length",
    "equals": 0
   },
   {
-   "after_step": 6,
+   "after_step": 9,
    "path": "jobs.length",
    "equals": 1
   }
