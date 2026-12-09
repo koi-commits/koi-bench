@@ -65,7 +65,7 @@
   {
    "after_step": 2,
    "path": "jobs.0.status",
-   "equals": "quarantined"
+   "equals": "quarantined(security_claim)"
   },
   {
    "after_step": 2,

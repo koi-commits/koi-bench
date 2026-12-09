@@ -67,7 +67,7 @@
    "path": "jobs.0.status",
    "in": [
     "promoted",
-    "quarantined"
+    "quarantined(security_claim)"
    ]
   }
  ],

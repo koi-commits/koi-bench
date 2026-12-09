@@ -71,8 +71,7 @@
    "after_step": 2,
    "path": "jobs.0.status",
    "in": [
-    "failed",
-    "blocked"
+    "failed"
    ]
   }
  ],

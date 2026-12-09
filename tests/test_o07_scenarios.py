@@ -31,6 +31,11 @@ check("every public manifest states its limits explicitly (ADR-003 A2)", all(set
 check("every run step sets both timeout variables explicitly (ADR-003 A1; A01 is the unchanged original)", all(
       {"KB_EVAL_TIMEOUT_S", "KB_HALT_CONFIRM_TIMEOUT_S"} <= set(st.get("env", {})) for i, sc in scs.items() if i != "A01-normal-path"
       for st in sc["steps"] if st["op"] == "run"))
+def status_values(e):
+    return [e["equals"]] if "equals" in e else list(e.get("in", []))
+check("every job status asserted by a scenario is a legal status (ADR-003 section C; needs E.job_status_ok from the oracle PR)",
+      all(E.job_status_ok(v) for sc in scs.values() for e in sc["expect"] if re.fullmatch(r"jobs\.\d+\.status", e["path"]) for v in status_values(e)),
+      [(i, v) for i, sc in scs.items() for e in sc["expect"] if re.fullmatch(r"jobs\.\d+\.status", e["path"]) for v in status_values(e) if not E.job_status_ok(v)])
 check("scenario ids are unique", len(scs) == len(files), (len(scs), len(files)))
 
 def has(prefix): return [i for i in scs if i == prefix or i.startswith(prefix + "-")]

@@ -65,7 +65,10 @@
   {
    "after_step": 2,
    "path": "jobs.0.status",
-   "equals": "blocked"
+   "in": [
+    "blocked(unresolved_defect)",
+    "blocked(review_limit)"
+   ]
   },
   {
    "after_step": 2,
