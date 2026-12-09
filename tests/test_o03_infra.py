@@ -2,6 +2,7 @@
 Covers scenario schema (fake_evaluator), scenario-pack membership and SHA-256 (F8), the executor environment (F4),
 oracle O7 (infra_crash, F6) and the strengthened oracle O3 (F7), and that the oracle ignores the fake evaluator (F5)."""
 import contextlib, hashlib, io, json, os, sys, tarfile, tempfile, types
+sys.dont_write_bytecode = True      # imported modules must not leave __pycache__ inside acceptance/ (the pack lists its contents)
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "..")
 sys.path.insert(0, os.path.join(ROOT, "g0", "lib"))
@@ -41,9 +42,9 @@ check("F2 unknown top-level key still rejected", E.validate_scenario(sc(fake_eva
 check("F2 the removed mock agent is not a scenario key", E.validate_scenario(sc(mock_agent={})) == ["keys"])
 
 # ------------------------------------------------------------------ F3/F8: scenario-pack membership and hash
-PLACEHOLDER = os.path.join(ROOT, "acceptance", "fake-evaluator", "fake_evaluator.py")
-check("F8 the placeholder exists in the repo", os.path.isfile(PLACEHOLDER))
-repo_bytes = open(PLACEHOLDER, "rb").read()
+FAKE_EVALUATOR = os.path.join(ROOT, "acceptance", "fake-evaluator", "fake_evaluator.py")
+check("F8 the fake evaluator exists in the repo", os.path.isfile(FAKE_EVALUATOR))
+repo_bytes = open(FAKE_EVALUATOR, "rb").read()
 with tempfile.TemporaryDirectory() as tmp:
     suite = os.path.join(tmp, "suite")
     for sub, fn, data in (("fake-supervisor", "fake_supervisor.py", b"# fake supervisor\n"), ("fake-evaluator", "fake_evaluator.py", repo_bytes),
@@ -84,8 +85,25 @@ with tempfile.TemporaryDirectory() as tmp:
     with contextlib.redirect_stdout(buf):
         rc = E.cmd_scenario_pack(types.SimpleNamespace(scenario=scn, suite_dir=suite, orch_dir=orch, out=pack))
     r = json.loads(buf.getvalue())
-    check("F3 scenario-pack exits non-zero when acceptance/fake-evaluator is missing", rc not in (0, None) and r.get("ok") is False, (rc, r))
+    check("F3 scenario-pack exits 2 when acceptance/fake-evaluator is missing", rc == 2 and r.get("ok") is False, (rc, r))
     check("F3 the error names the missing directory and no package is written", "fake-evaluator" in json.dumps(r) and not os.path.exists(pack), r)
+    json.dump(sc(fake_evaluator=sized(65537)), open(scn, "w"))
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = E.cmd_scenario_pack(types.SimpleNamespace(scenario=scn, suite_dir=suite, orch_dir=orch, out=pack))
+    r = json.loads(buf.getvalue())
+    check("F3 scenario-pack exits 2 on a schema error too (same code as the missing directory)", rc == 2 and r.get("errors") == ["too_large"], (rc, r))
+    check("F3 a schema error writes no package", not os.path.exists(pack))
+    for label, raw in (("truncated JSON", b'{"schema_version": "0.1",'), ("duplicate key", b'{"a": 1, "a": 2}'), ("NaN", b'{"a": NaN}'), ("empty file", b""),
+                       ("binary junk", b"\xff\xfe\x00")):
+        open(scn, "wb").write(raw)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = E.cmd_scenario_pack(types.SimpleNamespace(scenario=scn, suite_dir=suite, orch_dir=orch, out=pack))
+        r = json.loads(buf.getvalue())
+        check("F3 scenario-pack on malformed JSON (%s) exits 2 with ok=false and no package" % label,
+              rc == 2 and r.get("ok") is False and r.get("errors") and not os.path.exists(pack), (rc, r))
+    json.dump(sc(), open(scn, "w"))
     os.makedirs(os.path.join(suite, "acceptance", "fake-evaluator"))
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
@@ -102,11 +120,11 @@ with tempfile.TemporaryDirectory() as tmp:
     on_disk = sorted("suite/fake-evaluator/" + f for f in os.listdir(os.path.join(ROOT, "acceptance", "fake-evaluator")) if f != "__pycache__")
     check("F8 real-repo pack: members of suite/fake-evaluator/ are exactly fake_evaluator.py",
           packed == ["suite/fake-evaluator/fake_evaluator.py"] == on_disk, (packed, on_disk))
-# the placeholder is loadable and is not a judge
+# the fake evaluator is loadable without side effects
 import importlib.util
-spec = importlib.util.spec_from_file_location("fake_evaluator_placeholder", PLACEHOLDER)
+spec = importlib.util.spec_from_file_location("fake_evaluator_under_test", FAKE_EVALUATOR)
 mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
-check("F8 the placeholder loads without side effects", mod is not None)
+check("F8 the fake evaluator loads without side effects", mod is not None)
 
 # ------------------------------------------------------------------ F4: executor environment
 sys.argv = ["kb_scenario_exec", os.path.join(tempfile.gettempdir(), "kb-o03-exec-test")]
@@ -215,16 +233,67 @@ bound("attempt_id deleted from the promotion only", job(promotions=[drop(good_p,
 bound("same nonexistent attempt_id on both sides", job(promotions=[dict(good_p, attempt_id="att-ghost")], verifications=[dict(good_v, attempt_id="att-ghost")]))
 for label, v in (("number", 7), ("list", ["att-1"]), ("bool", True), ("dict", {"a": 1})):
     bound("attempt_id of type %s" % label, job(promotions=[dict(good_p, attempt_id=v)], verifications=[dict(good_v, attempt_id=v)]))
-other = job(job_id="job-000002")
-other["attempts"][0]["attempt_id"] = "att-2"
+# the other job is complete and legal on its own: its attempt, verification and promotion all say att-2
+other = job(job_id="job-000002", attempts=[dict(job()["attempts"][0], attempt_id="att-2")],
+            verifications=[dict(good_v, attempt_id="att-2")], promotions=[dict(good_p, attempt_id="att-2")])
+REGS = {"job-000001": EV, "job-000002": EV}
+check("F7 attempt binding (control): the other job passes the oracle on its own", E.oracle({"jobs": [other]}, CAS, REGS)["ok"] is True)
+# job 1 is also complete and legal on its own, with its own attempt att-1
+check("F7 attempt binding (control): job 1 with its own attempt passes next to the other job", E.oracle({"jobs": [job(), other]}, CAS, REGS)["ok"] is True)
+# the ONLY defect: job 1's promotion (and its verification) name att-2, which belongs to job 2
 cross = job(promotions=[dict(good_p, attempt_id="att-2")], verifications=[dict(good_v, attempt_id="att-2")])
-r = E.oracle({"jobs": [cross, other]}, CAS, {"job-000001": EV, "job-000002": EV})
-check("F7 attempt binding: promotion pointing at another job's attempt -> O3 and O6 violations",
-      not r["ok"] and any(x.startswith("O3 promotion attempt_id") for x in r["violations"]) and any(x.startswith("O6 ") for x in r["violations"]), r)
-check("F7 attempt binding: the consistent job in the same status is not blamed", not any("job-000002" in x for x in r["violations"]))
+r = E.oracle({"jobs": [cross, other]}, CAS, REGS)
+check("F7 attempt binding: cross-job reference is the only defect, and it yields exactly the O3 and O6 binding violations",
+      sorted(r["violations"]) == sorted(["O3 promotion attempt_id is missing, empty or not an attempt of this job (final#0)",
+                                         "O6 promoted attempt unknown, self-review cannot be checked (final#0)"]), r)
+check("F7 attempt binding: the same cross-job evidence is not blamed on the other job (it passes alone)", E.oracle({"jobs": [other]}, CAS, REGS)["ok"] is True)
+# unhashable attempt_id entries must not raise TypeError when the attempt index is built
+for label, val in (("list", ["att-1"]), ("dict", {"a": 1}), ("nested list", [[1]]), ("number", 7), ("null", None), ("empty string", ""), ("bool", True)):
+    bad = job(); bad["attempts"] = [dict(bad["attempts"][0]), dict(bad["attempts"][0], attempt_id=val, attempt_no=2)]
+    try:
+        r = orc(bad)
+    except Exception as ex:  # noqa: BLE001
+        r = None; check("F7 attempts list with attempt_id %s does not raise (%s)" % (label, type(ex).__name__), False)
+    if r is not None:
+        check("F7 attempts list with attempt_id %s: no exception, an O3 violation names the entry" % label,
+              not r["ok"] and any(x.startswith("O3 attempt entry has a missing, empty or non-string attempt_id") for x in r["violations"]), r)
+bad = job(); bad["attempts"][0]["stage"] = ["build"]
+try:
+    r = orc(bad); check("F7 an unhashable stage does not raise either", isinstance(r, dict))
+except Exception as ex:  # noqa: BLE001
+    check("F7 an unhashable stage does not raise either", False, type(ex).__name__)
 check("F7 attempt binding: a valid promotion still passes next to the others", orc(job())["ok"] is True)
 r = orc(job(verifications=[dict(good_v, attempt_id=None)]))
 check("F7 verification attempt_id None does not match the valid promotion attempt", r["violations"] == ["O3 promotion without passing verification (final#0)"], r)
+
+# O6 (audit of PR 46): a missing adapter_id is itself a violation, and self-review is checked on its own
+def review(adapter, aid="att-2", **kw):
+    a = {"attempt_id": aid, "attempt_no": 1, "stage": "review", "adapter_id": adapter, "status": "collected", "failure_category": None,
+         "claim_status": "valid"}
+    a.update(kw); return a
+def with_review(rev, build_adapter="codex"):
+    j = job(); j["attempts"][0]["adapter_id"] = build_adapter; j["attempts"].append(rev); return j
+r = orc(with_review(review("claude")))
+check("O6 a review by another adapter is accepted", r["ok"] is True, r)
+r = orc(with_review(review("codex")))
+check("O6 self-review (same adapter on the promoted build and the review) is a violation", r["violations"] == ["O6 self-review on final#0"], r)
+b = job(); del b["attempts"][0]["adapter_id"]; b["attempts"].append(review("claude"))
+r = orc(b)
+check("O6 promoted attempt without adapter_id is an explicit violation", r["violations"] and all(x.startswith("O6 ") and "adapter_id" in x for x in r["violations"]), r)
+b = job(); del b["attempts"][0]["adapter_id"]; rv = review("claude"); del rv["adapter_id"]; b["attempts"].append(rv)
+r = orc(b)
+check("O6 adapter_id missing on both sides is an explicit violation, not an implicit self-review match",
+      r["violations"] and all(x.startswith("O6 ") and "adapter_id" in x for x in r["violations"]) and not any("self-review on" in x for x in r["violations"]), r)
+rv = review("claude"); del rv["adapter_id"]
+r = orc(with_review(rv))
+check("O6 review attempt without adapter_id is an explicit violation naming the attempt", r["violations"] == ["O6 review attempt att-2 adapter_id is missing or empty"], r)
+for label, val in (("empty string", ""), ("null", None), ("number", 3), ("list", ["claude"])):
+    r = orc(with_review(review(val)))
+    check("O6 review adapter_id %s is a violation" % label, r["violations"] == ["O6 review attempt att-2 adapter_id is missing or empty"], r)
+    j = job(); j["attempts"][0]["adapter_id"] = val; j["attempts"].append(review("claude"))
+    r = orc(j)
+    check("O6 promoted adapter_id %s is a violation" % label, any(x.startswith("O6 promoted attempt adapter_id") for x in r["violations"]) and not r["ok"], r)
+check("O6 a promotion with no review attempts and a valid adapter_id is still accepted", orc(job())["ok"] is True)
 
 # O7 through the oracle
 for cat, want in (("infra_crash", True), ("bogus_category", False)):

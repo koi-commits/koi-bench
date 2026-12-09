@@ -590,17 +590,20 @@ def oracle(status, root_files, registered=None):
         last_no = {}
         for a in atts:
             aid = a.get("attempt_id")
-            if aid in attempt_ids:
-                v.append("O4 duplicate attempt %s" % aid)
-            attempt_ids.add(aid)
-            by_id[aid] = a
+            if not isinstance(aid, str) or not aid:       # also covers unhashable values (list, dict): never used as a key
+                v.append("O3 attempt entry has a missing, empty or non-string attempt_id (%s)" % jid)
+            else:
+                if aid in attempt_ids:
+                    v.append("O4 duplicate attempt %s" % aid)
+                attempt_ids.add(aid)
+                by_id[aid] = a
             if a.get("status") not in ATTEMPT_STATUS:
                 v.append("O7 %s attempt status" % aid)
             if a.get("failure_category") not in FAILURE_CATEGORIES:
                 v.append("O7 %s failure_category" % aid)
             if a.get("claim_status") not in CLAIM_STATUS:
                 v.append("O7 %s claim_status" % aid)
-            key = a.get("stage")
+            key = repr(a.get("stage"))
             no = a.get("attempt_no")
             if not isinstance(no, int) or (key in last_no and no <= last_no[key]):
                 v.append("O4 %s attempt_no not increasing" % aid)
@@ -640,9 +643,19 @@ def oracle(status, root_files, registered=None):
                 options = [pass_defects(p, x, registered.get(jid)) for x in passing]
                 if all(options):
                     v.extend(min(options, key=len))
-            src = by_id[aid]
+            src_adapter = by_id[aid].get("adapter_id")
+            if not isinstance(src_adapter, str) or not src_adapter:
+                v.append("O6 promoted attempt adapter_id is missing or empty, self-review cannot be checked (%s)" % p.get("slot"))
+                continue
             for a in atts:
-                if a.get("stage") == "review" and a.get("adapter_id") == src.get("adapter_id"):
+                if a.get("stage") != "review":
+                    continue
+                rev_adapter = a.get("adapter_id")
+                if not isinstance(rev_adapter, str) or not rev_adapter:
+                    msg = "O6 review attempt %s adapter_id is missing or empty" % a.get("attempt_id")
+                    if msg not in v:
+                        v.append(msg)
+                elif rev_adapter == src_adapter:
                     v.append("O6 self-review on %s" % p.get("slot"))
         if job.get("status") == "promoted" and not any(str(p.get("slot", "")).startswith("final#") for p in promos):
             v.append("O8 promoted without final slot")
@@ -859,11 +872,15 @@ def _add_bytes(tf, name, data, executable=False):
 def cmd_scenario_pack(args):
     with open(args.scenario, "rb") as f:
         raw = f.read(1 << 20)
-    sc = strict_loads(raw)
+    try:
+        sc = strict_loads(raw)
+    except Exception as e:  # noqa: BLE001 - malformed JSON is a schema error like any other
+        out({"ok": False, "errors": ["parse: %s" % type(e).__name__]})
+        return 2
     errs = validate_scenario(sc)
     if errs:
         out({"ok": False, "errors": errs})
-        return 0
+        return 2
     if not os.path.isdir(os.path.join(args.suite_dir, "acceptance", "fake-evaluator")):
         out({"ok": False, "errors": ["fake-evaluator directory missing: acceptance/fake-evaluator"]})
         return 2
