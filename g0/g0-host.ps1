@@ -75,15 +75,20 @@ function SaveAuth($auth) {
     $json | Out-File $AuthCopy -Encoding utf8
     PutFile '/var/lib/kb/authorization.json' $json
 }
-function ReadDeadline([string]$who) {
+function ReadDeadline([string]$prompt) {
+    # Strict parse; the answer is stored as UTC epoch seconds.
     while ($true) {
-        $s = Read-Host "$who reset card expiry, format yyyy-MM-dd HH:mm +08:00 (use the card's time zone)"
+        $s = Read-Host $prompt
         try {
             $d = [DateTimeOffset]::ParseExact($s.Trim(), 'yyyy-MM-dd HH:mm zzz', [Globalization.CultureInfo]::InvariantCulture)
             Write-Host ("  understood as {0:u} UTC" -f $d.UtcDateTime)
             return @{ raw = $s.Trim(); epoch = $d.ToUnixTimeSeconds() }
         } catch { Write-Host '  could not parse that exactly; please retry' -ForegroundColor Yellow }
     }
+}
+function ReadProviderLimit([string]$who) {
+    # ADR-001 section 4: this is only ONE of the two inputs of the effective deadline (the provider usage limit).
+    return ReadDeadline "$who provider usage limit (e.g. the reset card expiry), format yyyy-MM-dd HH:mm +08:00 (use the card's time zone)"
 }
 
 if ($Stage -eq 'G0a') {
@@ -101,8 +106,8 @@ if ($Stage -eq 'G0a') {
         'This creates a NEW WSL distro "kb-lab" under D:\koi-bench\wsl, installs Ubuntu packages and two',
         'pinned agent CLIs inside it, and runs offline boundary probes. It makes NO model calls and needs NO login.',
         'It does not touch your other distros, D:\Claude, D:\Codex, or any existing configuration.')
-    $claudeExp = ReadDeadline 'Claude'
-    $codexExp = ReadDeadline 'Codex'
+    $claudeExp = ReadProviderLimit 'Claude'
+    $codexExp = ReadProviderLimit 'Codex'
 
     Step "Create $Distro"
     New-Item -ItemType Directory -Force -Path $VmDir | Out-Null
@@ -120,11 +125,15 @@ if ($Stage -eq 'G0a') {
 
     Step 'Base provisioning (Ubuntu packages, users, directories, TCB helpers; about 5 minutes)'
     InKbLog 'bash /root/kb-g0/kb-provision.sh base' (Join-Path $Reports 'provision-base.log')
-    PutFile '/var/lib/kb/deadlines.json' (@{ claude = $claudeExp.epoch; codex = $codexExp.epoch } | ConvertTo-Json)
+    # Only the provider limits are known here; the authorization window end (and so the effective deadline) is set at every Authorize.
+    PutFile '/var/lib/kb/deadlines.json' ([ordered]@{
+        claude = [ordered]@{ provider_limit = $claudeExp.epoch; authorization_window_end = $null }
+        codex  = [ordered]@{ provider_limit = $codexExp.epoch;  authorization_window_end = $null }
+    } | ConvertTo-Json -Depth 4)
     $auth = [ordered]@{
         schema_version = '0.1'; project = 'koi-bench'; owner = 'koi'
         tiers = [ordered]@{ provisioning = $true; g0_live_probes = $false; engineering = $false; benchmark = $false }
-        deadlines_raw = [ordered]@{ claude = $claudeExp.raw; codex = $codexExp.raw }
+        provider_limits_raw = [ordered]@{ claude = $claudeExp.raw; codex = $codexExp.raw }
         disabled_providers = @()
         approval = $null
     }
@@ -192,11 +201,28 @@ if ($Stage -eq 'Authorize') {
     $auth = Get-Content $AuthCopy -Raw | ConvertFrom-Json
     $auth.disabled_providers = @($st.disabled_providers)
     Step "Authorization tier 3: $Tier"
+    # ADR-001 section 4: effective deadline = min(authorization window end, known provider usage limit), set at every Authorize.
+    $win = ReadDeadline 'Authorization window end (unattended runs must stop by then), format yyyy-MM-dd HH:mm +08:00'
+    $dlRaw = (& wsl.exe -d $Distro -u root -- cat /var/lib/kb/deadlines.json) -join "`n"
+    if ($LASTEXITCODE -ne 0 -or -not $dlRaw) { Fail 'cannot read /var/lib/kb/deadlines.json (provider usage limits)' }
+    $dl = $dlRaw | ConvertFrom-Json
+    $newDl = [ordered]@{}
+    foreach ($p in @('claude', 'codex')) {
+        $lim = $dl.$p.provider_limit
+        if (($null -eq $lim) -or (($lim -isnot [long]) -and ($lim -isnot [int]))) { Fail "no provider usage limit recorded for $p in deadlines.json (rerun G0a)" }
+        $eff = $win.epoch
+        if ([long]$lim -lt $eff) { $eff = [long]$lim }
+        $newDl[$p] = [ordered]@{ provider_limit = $lim; authorization_window_end = $win.epoch; effective = $eff }
+        Write-Host ("  {0}: effective deadline {1:u} UTC" -f $p, [DateTimeOffset]::FromUnixTimeSeconds($eff).UtcDateTime)
+    }
     Confirm ('YES-' + $Tier.ToUpper()) @(
-        "This allows unattended $Tier runs inside kb-lab until the card deadlines.",
+        "This allows unattended $Tier runs inside kb-lab until the effective deadlines shown above",
+        '(the earlier of the authorization window end and each provider usage limit).',
         "Providers disabled by G0: $($st.disabled_providers -join ', ')",
         'Accepted residual risks (spec section 12): shared WSL kernel; agent processes can reach the internet',
         'for their own provider API; ~/.claude.json persists between attempts; server-side memory is unverifiable.')
+    PutFile '/var/lib/kb/deadlines.json' ($newDl | ConvertTo-Json -Depth 4)
+    $auth | Add-Member -NotePropertyName authorization_window_raw -NotePropertyValue $win.raw -Force
     $auth.tiers.$Tier = $true
     $auth.approval = $null
     SaveAuth $auth

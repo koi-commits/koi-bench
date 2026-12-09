@@ -18,7 +18,7 @@
 acceptance/public/scenarios/*.json    对 Codex 可见
 acceptance/holdout/scenarios/*.json   至少 3 个，只进入验证域；不得在 public 中引用或暗示
 acceptance/fake-supervisor/fake_supervisor.py
-acceptance/mock-agent/
+acceptance/fake-evaluator/fake_evaluator.py
 acceptance/null-stub/kb.py
 每个场景都必须对 null-stub 失败（可信方会实际运行这项对照）。
 

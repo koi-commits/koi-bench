@@ -62,12 +62,12 @@ check("malformed claim -> not accepted", a.get("accepted_artifact") is None, a)
 a = scenario("exited", "success", ok_col, inspect_ok=False)
 check("inspect failure -> not accepted, no evidence", a.get("accepted_artifact") is None and a.get("evidence_artifact") is None, a)
 
-# R5-05 gates
+# R5-05 gates, as revised by I01 / ADR-001 §6 (G2 needs the relay conditions, not G1_PASS; the Pilot needs the relay-gate: see
+# test_i01_gates.py for the full coverage)
 try:
-    R.g2(); check("g2 without G1_PASS refused", False)
+    R.g2(); check("g2 without the relay conditions refused", False)
 except R.Stop as e:
-    check("g2 without G1_PASS refused", "G1_PASS" in str(e))
-json.dump({"status": "G1_PASS"}, open(os.path.join(R.KB, "reports", "g1-gate.json"), "w"))
+    check("g2 without the relay conditions refused", "relay conditions" in str(e))
 try:
     R.pilot(); check("pilot without frozen devset refused", False)
 except R.Stop as e:
