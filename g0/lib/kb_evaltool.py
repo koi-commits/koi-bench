@@ -51,7 +51,17 @@ RUN_RE = re.compile(rb"[A-Za-z0-9_\-.+/=]{20,}")
 CLAIM_VALUES = {"completed", "partial", "blocked", "failed"}
 FINDING_CATEGORIES = {"confirmed_defect", "security_violation", "advisory"}
 SEVERITIES = {"high", "medium", "low"}
-JOB_STATUS = {"queued", "active", "promoted", "failed", "blocked", "quarantined", "cancelled"}
+JOB_STATUS = {"queued", "active", "promoted", "failed", "cancelled"}       # statuses without a reason (ADR-003 section C)
+JOB_REASONS = {"blocked": {"auth", "quota_exhausted", "policy_denied", "deadline_guard", "unresolved_defect", "reviewer_conflict", "review_limit"},
+               "quarantined": {"security_alert", "security_claim", "integrity", "logic_error"}}       # closed set, ADR-003 section C
+JOB_REASONED_RE = re.compile(r"(blocked|quarantined)\(([a-z0-9_]+)\)")
+
+
+def job_status_ok(st):
+    if not isinstance(st, str):
+        return False
+    m = JOB_REASONED_RE.fullmatch(st)
+    return st in JOB_STATUS or bool(m and m.group(2) in JOB_REASONS[m.group(1)])
 ATTEMPT_STATUS = {"planned", "running", "exited", "collected", "uncertain", "infra_error", "cancelled"}
 FAILURE_CATEGORIES = {None, "task_failure", "timeout", "invalid_output", "quota_exhausted", "auth_error",
                       "provider_unavailable", "uncertain", "unclassified", "infra_crash", "sandbox_violation",
@@ -586,7 +596,7 @@ def oracle(status, root_files, registered=None):
     attempt_ids = set()
     for job in status["jobs"]:
         jid = job.get("job_id")
-        if job.get("status") not in JOB_STATUS:
+        if not job_status_ok(job.get("status")):
             v.append("O7 %s job status" % jid)
         atts = job.get("attempts", [])
         by_id = {}
