@@ -41,7 +41,10 @@ $cases = @(
     @{ n = 'exit 0 and complete is the string true'; rc = 0; l = @('{"complete": "true"}');         want = $false },
     @{ n = 'exit 0 and complete is 1';            rc = 0; l = @('{"complete": 1}');                want = $false },
     @{ n = 'exit 0 and output is a JSON array';   rc = 0; l = @('[{"complete": true}]');           want = $false },
-    @{ n = 'exit 0 and output is a bare true';    rc = 0; l = @('true');                           want = $false }
+    @{ n = 'exit 0 and output is a bare true';    rc = 0; l = @('true');                           want = $false },
+    @{ n = 'exit 0 and unquoted complete key';    rc = 0; l = @('{complete: true}');               want = $false },
+    @{ n = 'exit 0 and complete appears twice';   rc = 0; l = @('{"complete": false, "complete": true}'); want = $false },
+    @{ n = 'exit 0 and only Complete (case variant)'; rc = 0; l = @('{"Complete": true}');         want = $false }
 )
 foreach ($c in $cases) {
     $got = HaltVerdict $c.rc $c.l
