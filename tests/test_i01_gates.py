@@ -505,6 +505,44 @@ launched = []
 check("D01 g2: no provider cleared -> refused before any launch", "no provider cleared" in refused(R.g2) and launched == [], launched)
 lab.close()
 
+# ---------------------------------------------------------------- pilot(): a provider that is not cleared is skipped and recorded, the other runs
+lab = Lab()
+task_root = os.path.join(lab.root, "taskroot")
+os.makedirs(os.path.join(task_root, "tasks", "t1", "input"))
+put(os.path.join(task_root, "tasks", "t1", "prompt.md"), b"do the task", raw=True)
+put(os.path.join(lab.root, "spec", "prompts", "pilot.md"), b"pilot prompt", raw=True)
+lab.devset = {"frozen": True, "tasks": {"claude:t1": {"valid": True, "source": "sha256:" + "1" * 64, "author_family": "anthropic",
+                                                       "task": {"check_type": "driver", "version": "1", "dimension": "d"}}}}
+lab.write_devset()
+lab.online = [r for r in lab.online if r["id"] != "C03-claude-minimal-call"]          # Claude not cleared, Codex cleared, common conditions all hold
+put(os.path.join(lab.rep, "g0-online.json"), lab.online)
+quiet(R.relay_gate)
+R.SPEC = os.path.join(lab.root, "spec")
+R.extract_cas = lambda *a, **k: task_root
+R.judge_driver_run = lambda *a, **k: "pass"
+R.pilot_report = lambda *a, **k: None
+ran = []
+R.run_attempt = lambda stage, adapter, *a, **k: (ran.append(adapter) or {"attempt_id": "a-" + adapter, "started_at": now_i, "accepted_artifact": "sha256:" + "2" * 64, "outcome": "exit_ok"})
+now_i = int(time.time())
+os.makedirs(os.path.join(R.RELAY, "inputs"), exist_ok=True)
+quiet(R.pilot)
+rows = [json.loads(x) for x in open(os.path.join(R.RELAY, "pilot-results.jsonl"))]
+check("pilot: the cleared provider (codex) runs, the not-cleared one (claude) does not", ran == ["codex"] and [r["adapter"] for r in rows] == ["codex"], (ran, rows))
+unc = [json.loads(x) for x in open(os.path.join(R.RELAY, "uncovered.jsonl"))]
+check("pilot: the skipped provider is written to uncovered.jsonl (once)", [(u["stage"], u["provider"]) for u in unc] == [("pilot", "claude")], unc)
+quiet(R.pilot)
+check("pilot: a rerun does not repeat the finished attempt and does not duplicate the uncovered row",
+      ran == ["codex"] and len(open(os.path.join(R.RELAY, "uncovered.jsonl")).read().splitlines()) == 1, ran)
+lab.close()
+lab = Lab()
+lab.online = [r for r in lab.online if "minimal-call" not in r["id"] or "codex" in r["id"]]
+put(os.path.join(lab.rep, "g0-online.json"), lab.online)
+quiet(R.relay_gate)
+put(os.path.join(lab.rep, "e01-verification.json"), lab.evidence(status="FAIL"))
+ran.clear()
+check("pilot: a failing COMMON condition stops the Pilot (it is not a per-provider skip)", "e01_independent_verification" in refused(R.pilot) and ran == [], ran)
+lab.close()
+
 # ---------------------------------------------------------------- D02 (require_gate re-verifies the current conditions)
 def after_issue(label, mutate, needle, prov=None, exc=R.Stop):
     lab = Lab()
