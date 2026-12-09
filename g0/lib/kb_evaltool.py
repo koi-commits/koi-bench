@@ -425,7 +425,8 @@ def cmd_classify(_args):
 
 # ---------------------------------------------------------------- scenarios (spec §6.5)
 OPS = {"init", "submit", "run", "recover", "stop", "halt"}
-STEP_ENV = {"KB_CRASHPOINT", "KB_NOW"}
+TIMEOUT_ENV = {"KB_EVAL_TIMEOUT_S", "KB_HALT_CONFIRM_TIMEOUT_S"}
+STEP_ENV = {"KB_CRASHPOINT", "KB_NOW", "KB_EVAL_TIMEOUT_S", "KB_HALT_CONFIRM_TIMEOUT_S"}      # the two timeouts: ADR-003 A1
 EXPECT_OPS = {"equals", "in", "absent", "gte", "lte"}
 PATH_RE = re.compile(r"[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)*")
 FILE_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}\.json")
@@ -467,6 +468,8 @@ def validate_scenario(sc):
         env = st.get("env", {})
         if not isinstance(env, dict) or not set(env) <= STEP_ENV or any(not isinstance(v, str) or len(v) > 64 for v in env.values()):
             errs.append("step%d env" % i)
+        elif any(not re.fullmatch(r"[1-9][0-9]{0,2}", v) or int(v) > 300 for k, v in env.items() if k in TIMEOUT_ENV):
+            errs.append("step%d env" % i)         # ADR-003 A1: a decimal integer string 1-300
         for k, hi in (("timeout", 600), ("max_steps", 10000)):
             if k in st and (not isinstance(st[k], int) or isinstance(st[k], bool) or not 1 <= st[k] <= hi):
                 errs.append("step%d %s" % (i, k))

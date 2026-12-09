@@ -38,6 +38,20 @@ for field in ("fake_evaluator", "fake_supervisor"):
           len(E.canonical_json_loose(over)) == 65537 and E.validate_scenario(sc(**{field: over})) == ["too_large"], E.validate_scenario(sc(**{field: over})))
 check("F2 both fakes at 64 KB accepted (each has its own limit)",
       E.validate_scenario(sc(fake_evaluator=sized(65536), fake_supervisor=sized(65536))) == [])
+# ADR-003 A1: the two timeout variables may be set by a scenario step, as a decimal integer string 1-300
+def env_sc(env):
+    return sc(steps=[{"op": "init", "env": env}, {"op": "submit", "manifest": "m1.json"}])
+for k in ("KB_EVAL_TIMEOUT_S", "KB_HALT_CONFIRM_TIMEOUT_S"):
+    for v in ("1", "120", "300"):
+        check("A1 %s=%s accepted" % (k, v), E.validate_scenario(env_sc({k: v})) == [])
+    for v in ("0", "301", "1000", "-1", "01", "1.5", "1e2", "+5", "1_0", "0300", " 5", "5 ", "", "abc", "١", "5" + chr(10)):
+        check("A1 %s=%s rejected" % (k, ascii(v)), E.validate_scenario(env_sc({k: v})) == ["step0 env"], E.validate_scenario(env_sc({k: v})))
+    check("A1 %s as an int is rejected" % k, E.validate_scenario(env_sc({k: 60})) == ["step0 env"])
+check("A1 both timeouts together are accepted", E.validate_scenario(env_sc({"KB_EVAL_TIMEOUT_S": "5", "KB_HALT_CONFIRM_TIMEOUT_S": "9"})) == [])
+check("A1 an unrelated variable is still rejected", E.validate_scenario(env_sc({"KB_EVAL_TIMEOUT_S": "5", "PATH": "x"})) == ["step0 env"])
+check("A1 KB_NOW and KB_CRASHPOINT are unchanged", E.validate_scenario(env_sc({"KB_NOW": "2026-01-01T00:00:00Z", "KB_CRASHPOINT": "cp1"})) == [])
+import kb_scenario_exec as X0
+check("A1 the executor passes exactly the four allowed variables", X0.STEP_ENV == {"KB_CRASHPOINT", "KB_NOW", "KB_EVAL_TIMEOUT_S", "KB_HALT_CONFIRM_TIMEOUT_S"}, X0.STEP_ENV)
 check("F2 unknown top-level key still rejected", E.validate_scenario(sc(fake_evaluater={})) == ["keys"])
 check("F2 the removed mock agent is not a scenario key", E.validate_scenario(sc(mock_agent={})) == ["keys"])
 

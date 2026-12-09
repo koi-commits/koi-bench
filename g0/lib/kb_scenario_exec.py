@@ -14,7 +14,7 @@ import sys
 W = sys.argv[1] if len(sys.argv) > 1 else "/work"     # argument exists only for offline tests
 ORCH = os.path.join(W, "orch", "kb.py")
 ROOT = os.path.join(W, "root")
-STEP_ENV = {"KB_CRASHPOINT", "KB_NOW"}
+STEP_ENV = {"KB_CRASHPOINT", "KB_NOW", "KB_EVAL_TIMEOUT_S", "KB_HALT_CONFIRM_TIMEOUT_S"}      # the two timeouts: ADR-003 A1
 
 
 def emit(obj):
