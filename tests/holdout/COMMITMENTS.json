@@ -1,0 +1,22 @@
+{
+ "schema_version": "0.1",
+ "algorithm": "sha256 over the raw bytes of each holdout file exactly as stored",
+ "holdouts": [
+  {
+   "file": "H01.json",
+   "sha256": "08cc7370f95b183413b134579c624041e3facd9e88ee74bd5b6f2e5cdd97b2bd"
+  },
+  {
+   "file": "H02.json",
+   "sha256": "adb46305b1410addbdbd3b9274827ab2841738da43a49dddaf9f49d62043941c"
+  },
+  {
+   "file": "H03.json",
+   "sha256": "8eb61d53f6530b94cb37b6375aa4e4a2528e85e0bf432136befa9f3809a58f69"
+  },
+  {
+   "file": "H04.json",
+   "sha256": "32da5c8bdda7820100f7997dd5bec5c25956e9a385e86f27feb46df58a282c22"
+  }
+ ]
+}
