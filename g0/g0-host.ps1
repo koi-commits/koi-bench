@@ -219,8 +219,26 @@ if ($Stage -in @('RunG1', 'RunG2', 'RunPilot')) {
 
 if ($Stage -eq 'Export') { Export; exit 0 }
 
+function HaltVerdict([int]$rc, [string[]]$lines) {
+    # True only if wsl.exe exited 0 AND the last non-empty output line (trailing CR removed) is exactly the
+    # sentinel kb-supervisor prints after the report when the halt is complete. The host does not parse JSON.
+    if ($rc -ne 0) { return $false }
+    $last = $null
+    foreach ($l in $lines) {
+        $t = ([string]$l).TrimEnd("`r")
+        if ($t.Trim() -ne '') { $last = $t }
+    }
+    return ($null -ne $last) -and ($last -ceq 'KB_HALT_COMPLETE')
+}
+
 if ($Stage -eq 'Halt') {
-    & wsl.exe -d $Distro -u root -- /usr/local/sbin/kb-supervisor halt
-    Write-Host 'HALT written; all kb units stopped. Remove /var/lib/kb/HALT inside kb-lab only after review.'
-    exit 0
+    $haltOut = @(& wsl.exe -d $Distro -u root -- /usr/local/sbin/kb-supervisor halt)
+    $haltRc = [int]$LASTEXITCODE
+    $haltOut | Out-Host
+    if (HaltVerdict $haltRc $haltOut) {
+        Write-Host 'HALT written; all kb units stopped. Remove /var/lib/kb/HALT inside kb-lab only after review.'
+        exit 0
+    }
+    Write-Host 'HALT requested; marker and unit stop NOT verified - inspect kb-lab manually' -ForegroundColor Red
+    exit 1
 }
