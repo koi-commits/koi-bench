@@ -6,6 +6,7 @@ Root, kb-lab only. A deliberately simple, sequential, resumable driver of FIXED 
                      -> scenario runs -> review -> fix rounds -> supervisor probes + one real loop -> report
   kb-relay g2        Development Set authoring (both agents) + checker self-tests
   kb-relay pilot     single-agent baseline on the frozen Development Set (tracks S-A, S-B)
+  kb-relay relay-gate  evaluate the relay gate (Pilot prerequisite, ADR-001 §6) and record reports/relay-gate.json
   kb-relay report    regenerate the exportable reports
   kb-relay policy-hash <authorization.json>
 Rules it enforces: it never runs agent code as root; it never parses agent content itself (kb-evaltool
@@ -13,8 +14,11 @@ does, as kb-eval); every step is recorded before it runs; a finished step is nev
 interrupted step is redone with a NEW attempt id; HALT/STOP, authorization tiers, G0 status and
 per-provider deadlines are checked before every launch.
 """
+import hashlib
 import json
+import math
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -47,6 +51,10 @@ class Stop(Exception):
     pass
 
 
+class NotCleared(Stop):
+    """One provider is not cleared; the other provider and the common conditions are unaffected (ADR-003 B1, B2)."""
+
+
 # ------------------------------------------------------------------ plumbing
 def now():
     return time.time()
@@ -71,11 +79,33 @@ def log(event, **kw):
 
 
 def jload(path, default=None):
+    """Missing file -> default. Corrupt or non-strict JSON (syntax error, duplicate key, NaN/Infinity) -> Stop: it is never read as
+    an empty state or as a pass. Ordinary floats (timestamps in the relay's own records) are fine."""
     try:
         with open(path, "rb") as f:
-            return json.loads(f.read())
+            raw = f.read()
     except FileNotFoundError:
         return default
+    except OSError as e:
+        raise Stop("%s cannot be read (%s)" % (path, e))
+    try:
+        return json.loads(raw, object_pairs_hook=_no_dup, parse_constant=_no_const, parse_float=_finite_float)
+    except ValueError as e:
+        raise Stop("%s is corrupt or not strict JSON (%s)" % (path, e))
+
+
+def jload_obj(path, default):
+    """For state and record files: a missing file is the default; a file that exists must hold a JSON object. null, a list, a
+    string or a number is corrupt (Stop), never read as an empty state. It must also carry every key of the default, so a
+    state such as {} is refused instead of crashing the caller later."""
+    obj = jload(path, None)
+    if obj is None and not os.path.exists(path):
+        return default
+    if not isinstance(obj, dict):
+        raise Stop("%s must hold a JSON object" % path)
+    if set(default) - set(obj):
+        raise Stop("%s lacks required keys: %s" % (path, ", ".join(sorted(set(default) - set(obj)))))
+    return obj
 
 
 def sup(*args, stdin_path=None):
@@ -134,9 +164,9 @@ def gate(tier, provider=None, timeout=0, large=False):
         raise Stop("HALT present")
     if os.path.exists(KB + "/STOP"):
         raise Stop("STOP present (drain)")
-    if (jload(KB + "/reports/g0-status.json") or {}).get("status") != "G0_PASS":
+    if jload_obj(KB + "/reports/g0-status.json", {}).get("status") != "G0_PASS":
         raise Stop("G0 has not passed")
-    auth = jload(KB + "/authorization.json") or {}
+    auth = jload_obj(KB + "/authorization.json", {})
     if auth.get("tiers", {}).get(tier) is not True:
         raise Stop("authorization tier '%s' not granted" % tier)
     approval = auth.get("approval") or {}
@@ -150,17 +180,264 @@ def gate(tier, provider=None, timeout=0, large=False):
     if st.free < MIN_FREE_BYTES:
         raise Stop("less than %d GB free disk" % (MIN_FREE_BYTES >> 30))
     if provider:
-        g0_disabled = (jload(KB + "/reports/g0-status.json") or {}).get("disabled_providers", [])
+        g0_disabled = jload_obj(KB + "/reports/g0-status.json", {}).get("disabled_providers", [])
         if provider in auth.get("disabled_providers", []) or provider in g0_disabled:
             raise Stop("provider %s disabled by G0 result or koi" % provider)
-        exp = (jload(KB + "/deadlines.json") or {}).get(provider)
-        if not isinstance(exp, (int, float)):
-            raise Stop("no valid deadline for %s (fail closed)" % provider)
+        exp = effective_deadline(provider)
         seal = exp - 3600
         if now() + timeout + 600 >= seal:
             raise Stop("deadline guard: %s attempt would cross T-1h" % provider)
         if large and now() >= exp - 12 * 3600:
             raise Stop("deadline guard: no large work within T-12h for %s" % provider)
+
+
+# ------------------------------------------------------------------ deadlines (ADR-001 §4)
+def _num(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
+def effective_deadline(provider):
+    """Effective deadline = min(koi's authorization window end, the known provider usage limit), set at every Authorize.
+    deadlines.json: {provider: {"authorization_window_end": epoch, "provider_limit": epoch|null, "effective": epoch}}.
+    Anything else fails closed (the rc5 format, a bare card expiry, has no authorization window and is refused)."""
+    recs = strict_jload(KB + "/deadlines.json")
+    rec = recs.get(provider) if isinstance(recs, dict) else None
+    if not isinstance(rec, dict):
+        raise Stop("no valid deadline record for %s (fail closed)" % provider)
+    if "provider_limit" not in rec:                     # a missing field is not the same as an explicit null (no known limit)
+        raise Stop("deadline record for %s has no provider_limit field (fail closed)" % provider)
+    bound = strict_jload(KB + "/authorization.json", floats=False)
+    bound = (bound.get("deadlines") or {}).get(provider) if isinstance(bound, dict) and isinstance(bound.get("deadlines"), dict) else None
+    if rec != bound:                                    # ADR-003 B4: the times must be the ones koi approved (they are inside the policy_hash)
+        raise Stop("deadline record for %s differs from the approved authorization (fail closed)" % provider)
+    win, lim = rec.get("authorization_window_end"), rec.get("provider_limit")
+    if not _num(win):
+        raise Stop("no authorization window end for %s (fail closed)" % provider)
+    if lim is not None and not _num(lim):
+        raise Stop("invalid provider usage limit for %s (fail closed)" % provider)
+    eff = win if lim is None else min(win, lim)
+    if rec.get("effective") != eff:
+        raise Stop("effective deadline for %s is not min(authorization window, provider limit) (fail closed)" % provider)
+    return eff
+
+
+# ------------------------------------------------------------------ TCB binding and gate records (ADR-001 §6, §7)
+TCB_REQUIRED = {"kb-supervisor", "kb-relay", "kb-probe", "kb-evaltool", "kb_evaltool.py", "kb_scenario_exec.py", "SHA256SUMS",
+                "managed-settings.json", "error-samples.json"}          # judging code, spec sums and the policy files (ADR-001 §6.7)
+PROVIDER_USER = {"claude": "kb-claude", "codex": "kb-codex"}
+EVIDENCE_KEYS = {"schema_version", "status", "tcb_digest"}
+
+
+def sha_hex(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def canon(obj):
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+def strict_jload(path, floats=True):
+    """None for a missing, unreadable or non-strict (duplicate keys, NaN, and floats unless floats=True) file: a gate condition
+    that reads it is then False. Gates never trust half-parsed input. Missing and corrupt are both None here on purpose: a gate
+    condition is False either way, whereas jload (state and records) stops on a corrupt file."""
+    try:
+        with open(path, "rb") as f:
+            return json.loads(f.read(), object_pairs_hook=_no_dup, parse_constant=_no_const,
+                              parse_float=_finite_float if floats else _no_float)
+    except (OSError, ValueError):
+        return None
+
+
+def tcb_snapshot():
+    """Re-hash NOW every file listed in reports/policy-hashes.txt (written by provisioning, sha256sum format).
+    Returns ({path: sha256}, errors); errors list a missing file, a hash that differs from the recorded one, a malformed
+    line or a missing required TCB member (supervisor, relay, probe, evaltool, judging code, spec sums)."""
+    snap, errs = {}, []
+    try:
+        with open(KB + "/reports/policy-hashes.txt", "r", encoding="utf-8") as f:
+            lines = [x.rstrip("\n") for x in f if x.strip()]
+    except OSError:
+        return {}, ["policy-hashes.txt missing"]
+    for ln in lines:
+        parts = ln.split(None, 1)
+        if len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{64}", parts[0]):
+            errs.append("malformed policy-hashes line")
+            continue
+        path = parts[1][1:] if parts[1].startswith("*") else parts[1]
+        try:
+            with open(path, "rb") as f:
+                cur = sha_hex(f.read())
+        except OSError:
+            errs.append("missing file: " + path)
+            continue
+        if cur != parts[0]:
+            errs.append("hash changed since provisioning: " + path)
+        snap[path] = cur
+    errs += ["TCB list lacks " + n for n in sorted(TCB_REQUIRED - {os.path.basename(p) for p in snap})]
+    return snap, errs
+
+
+def tcb_digest(snap):
+    return "sha256:" + sha_hex(canon(snap))
+
+
+def tcb_digest_or_stop():
+    snap, errs = tcb_snapshot()
+    if errs:
+        raise Stop("trusted environment check failed: " + "; ".join(errs[:3]))
+    return tcb_digest(snap)
+
+
+def devset_actual_hash():
+    """SHA-256 of the bytes of devset.json as they are now (not the text of devset.sha256), or None."""
+    try:
+        with open(KB + "/devset.json", "rb") as f:
+            return sha_hex(f.read())
+    except OSError:
+        return None
+
+
+def devset_errors():
+    """Empty list = a frozen, unchanged Development Set whose tasks all passed their self-test."""
+    try:
+        with open(KB + "/devset.json", "rb") as f:
+            body = f.read()
+        with open(KB + "/devset.sha256") as f:
+            frozen_hash = f.read().strip()
+    except OSError:
+        return ["pilot requires a frozen Development Set (run g2 first)"]
+    try:
+        devset = json.loads(body, object_pairs_hook=_no_dup, parse_constant=_no_const, parse_float=_finite_float)
+    except ValueError:
+        return ["Development Set changed after freezing (unreadable)"]
+    if sha_hex(body) != frozen_hash or not isinstance(devset, dict) or devset.get("frozen") is not True:
+        return ["Development Set changed after freezing"]
+    tasks = devset.get("tasks")
+    if not isinstance(tasks, dict) or not tasks or not all(isinstance(v, dict) and v.get("valid") is True for v in tasks.values()):
+        return ["Development Set empty or contains tasks without a passing self-test"]
+    return []
+
+
+def auth_state(tier):
+    """(approved and unchanged since approval, policy_hash). Same rules as gate(), without raising."""
+    try:
+        auth = jload_obj(KB + "/authorization.json", {})
+        current = compute_policy_hash(KB + "/authorization.json")
+    except (ValueError, OSError, Stop):
+        return False, None
+    approval = auth.get("approval") or {}
+    ok = auth.get("tiers", {}).get(tier) is True and approval.get("approved_by") == "koi" and approval.get("policy_hash") == current
+    return bool(ok), current
+
+
+def evidence_ok(name, digest):
+    """reports/<name>.json from another ticket (I02: supervisor-acceptance, I03/E01: e01-verification). Interface:
+    {"schema_version": "0.1", "status": "PASS", "tcb_digest": "<digest of the TCB it was produced against>"}."""
+    ev = strict_jload(KB + "/reports/%s.json" % name, floats=False)
+    return isinstance(ev, dict) and set(ev) == EVIDENCE_KEYS and ev["schema_version"] == "0.1" and ev["status"] == "PASS" \
+        and ev["tcb_digest"] == digest
+
+
+def c01_c08_ids(provider):
+    u = PROVIDER_USER[provider]
+    return ["C01-%s-flags" % u, "C02-%s-login-observed" % provider, "C03-%s-minimal-call" % provider,
+            "C04-%s-tool-network" % provider, "C05-%s-planted-config-ignored" % provider, "C06-%s-masked-state-fresh" % u,
+            "C07-policy-unchanged", "C08-%s-own-credential-read" % provider]
+
+
+def c01_c08_pass(provider, online):
+    if not isinstance(online, list):
+        return False
+    for rid in c01_c08_ids(provider):
+        hits = [r for r in online if isinstance(r, dict) and r.get("id") == rid]
+        if len(hits) != 1 or hits[0].get("result") != "PASS":
+            return False
+    return True
+
+
+def relay_gate_eval(skip_devset=False):
+    """ADR-001 §6 relay gate: every condition is evaluated on its own; a missing or unreadable input is False."""
+    snap, terrs = tcb_snapshot()
+    digest = tcb_digest(snap)
+    g0 = strict_jload(KB + "/reports/g0-status.json")
+    g0 = g0 if isinstance(g0, dict) else {}
+    online = strict_jload(KB + "/reports/g0-online.json")
+    auth_good, policy = auth_state("benchmark")
+    common = {"g0_pass": g0.get("status") == "G0_PASS",
+              "authorization_valid_policy_hash": auth_good,
+              "real_supervisor_acceptance": evidence_ok("supervisor-acceptance", digest),
+              "e01_independent_verification": evidence_ok("e01-verification", digest),
+              "devset_frozen_and_selftested": not devset_errors(),
+              "trusted_environment_intact": not terrs}
+    if skip_devset:
+        del common["devset_frozen_and_selftested"]
+    try:
+        auth = jload_obj(KB + "/authorization.json", {})
+    except Stop:
+        auth = {}
+    c4 = g0.get("condition4") if isinstance(g0.get("condition4"), dict) else {}
+    disabled = set(auth.get("disabled_providers", [])) | set(g0.get("disabled_providers", []))
+    providers = {}
+    for p in PROVIDER_USER:
+        crit = {"c01_c08_all_pass": c01_c08_pass(p, online), "not_disabled": p not in disabled and c4.get(p) == "PASS"}
+        providers[p] = {"status": "PASS" if all(crit.values()) else "FAIL", "criteria": crit}
+    ok = all(common.values()) and any(v["status"] == "PASS" for v in providers.values())
+    devset_h = devset_actual_hash()
+    return {"gate": "relay-gate", "status": "RELAY_PASS" if ok else "RELAY_FAIL", "criteria": common, "providers": providers,
+            "tcb_digest": digest, "tcb_files": snap, "policy_hash": policy, "devset_sha256": devset_h, "generated_at": now()}
+
+
+def relay_gate():
+    g = relay_gate_eval()
+    os.makedirs(KB + "/reports", mode=0o700, exist_ok=True)
+    fsync_write(KB + "/reports/relay-gate.json", json.dumps(g, sort_keys=True).encode())
+    print(json.dumps(g, sort_keys=True, indent=1))
+    return g
+
+
+def require_gate(name, provider=None):
+    """A recorded PASS is only good while the trusted environment is the one it was issued for (ADR-001 §7)."""
+    want = {"relay-gate": "RELAY_PASS", "g1-gate": "G1_PASS"}[name]
+    try:
+        g = jload(KB + "/reports/%s.json" % name)
+    except Stop:
+        raise Stop("%s has not passed: the gate file is corrupt or not strict JSON" % name)
+    if not isinstance(g, dict) or g.get("status") != want:
+        raise Stop("%s has not passed (%s)" % (name, want))
+    snap, errs = tcb_snapshot()
+    if errs:
+        raise Stop("trusted environment check failed: " + "; ".join(errs[:3]))
+    if g.get("tcb_digest") != tcb_digest(snap):
+        raise Stop("%s is stale: TCB file hashes changed since it was issued; rerun it" % name)
+    if name == "relay-gate":
+        if g.get("policy_hash") != auth_state("benchmark")[1]:
+            raise Stop("relay-gate is stale: authorization changed since it was issued; rerun it")
+        live = relay_gate_eval()                    # nothing is trusted from the cache: every condition is judged again now
+        if g.get("devset_sha256") != live["devset_sha256"]:
+            raise Stop("relay-gate is stale: Development Set changed since it was issued; rerun it")
+        bad = sorted(k for k, v in live["criteria"].items() if not v)
+        if bad:
+            raise Stop("relay-gate conditions no longer hold: " + ", ".join(bad))
+        if provider and ((g.get("providers") or {}).get(provider) or {}).get("status") != "PASS":
+            raise NotCleared("provider %s is not cleared by relay-gate" % provider)
+        if provider and live["providers"][provider]["status"] != "PASS":
+            raise NotCleared("provider %s is no longer cleared (C01-C08 or disabled status changed)" % provider)
+    return g
+
+
+def uncovered(stage, provider, reason):
+    """A provider that is not cleared is skipped and recorded as not covered (ADR-003 B1, B2)."""
+    path = RELAY + "/uncovered.jsonl"
+    if os.path.exists(path):                       # one row per (stage, provider): a Pilot loop must not repeat it for every task
+        for line in open(path, "rb"):
+            r = json.loads(line)
+            if (r["stage"], r["provider"]) == (stage, provider):
+                return
+    log("uncovered", stage=stage, provider=provider, reason=reason)
+    with open(path, "ab") as f:
+        f.write((json.dumps({"stage": stage, "provider": provider, "reason": reason, "at": now()}, sort_keys=True) + "\n").encode())
+        f.flush()
+        os.fsync(f.fileno())
 
 
 # ------------------------------------------------------------------ inputs and CAS
@@ -357,7 +634,7 @@ def suite_scenarios(suite_dir, which):
 # ------------------------------------------------------------------ G1 (spec §8.2)
 G1_TEXT = {
     "suite": "按 .kb/spec 的 §8.2 S1 与 Claude Code 提示词，交付 acceptance/ 目录（public、holdout、fake-supervisor、"
-             "mock-agent、null-stub）。所有验收测试都必须是 §6.5 格式的场景 JSON，放在 acceptance/<public|holdout>/scenarios/。",
+             "fake-evaluator、null-stub）。所有验收测试都必须是 §6.5 格式的场景 JSON，放在 acceptance/<public|holdout>/scenarios/。",
     "orchestrator": "按 .kb/spec 的 §6 契约实现编排器。入口必须是工作区根目录的 kb.py。可见验收场景在 suite/ 下（只读数据，"
                     "不要修改）。对场景的异议写进 .kb/findings.json，必须引用规范条款。",
     "review": "审查 review_target/ 下的编排器（只当数据，不执行）。.kb/s4-results.json 是可信方给出的场景结果。"
@@ -370,11 +647,15 @@ G1_TEXT = {
 
 
 def step(state, name, fn):
-    if name in state["done"]:
+    digest = tcb_digest_or_stop()           # ADR-001 §7: evidence records the TCB it was produced under
+    if name in state["done"] and (state.get("tcb") or {}).get(name) == digest:
         return state["done"][name]
-    log("step_start", step=name)
+    log("step_start", step=name)            # new, or recorded under another TCB version: (re)run
     res = fn()
+    if tcb_digest_or_stop() != digest:
+        raise Stop("TCB changed while step %s was running; rerun" % name)
     state["done"][name] = res
+    state.setdefault("tcb", {})[name] = digest
     fsync_write(RELAY + "/g1-state.json", json.dumps(state, sort_keys=True).encode())
     log("step_done", step=name)
     return res
@@ -411,7 +692,8 @@ def e01_task_dir():
 
 def suite_ok(suite_dir, rep):
     names = set(rep.get("deliverable_names", []))
-    need = ["acceptance/fake-supervisor/fake_supervisor.py", "acceptance/null-stub/kb.py"]
+    need = ["acceptance/fake-supervisor/fake_supervisor.py", "acceptance/fake-evaluator/fake_evaluator.py",
+            "acceptance/null-stub/kb.py"]
     errs = ["missing " + n for n in need if n not in names]
     pub, hold = suite_scenarios(suite_dir, "public"), suite_scenarios(suite_dir, "holdout")
     if len(pub) < 1 or len(hold) < 3:
@@ -424,8 +706,12 @@ def suite_ok(suite_dir, rep):
 
 
 def g1():
-    state = jload(RELAY + "/g1-state.json") or {"done": {}}
+    state = jload_obj(RELAY + "/g1-state.json", {"done": {}})
     os.makedirs(RELAY, mode=0o700, exist_ok=True)
+    try:
+        os.remove(KB + "/reports/g1-gate.json")          # an old G1_PASS must not outlive the start of a new run
+    except FileNotFoundError:
+        pass
 
     def s1_s2():
         feedback = ""
@@ -441,20 +727,21 @@ def g1():
                 feedback = "\n\n上一次交付未通过结构检查：" + "; ".join(errs[:10])
                 continue
             null_dir = os.path.join(sd, "acceptance", "null-stub")
-            ctrl = {os.path.basename(f): run_scenario(sd, null_dir, f)["verdict"]
+            ctrl = {os.path.relpath(f, sd): run_scenario(sd, null_dir, f)["verdict"]
                     for f in suite_scenarios(sd, "public") + suite_scenarios(sd, "holdout")}
             passing = [k for k, v in ctrl.items() if v == "pass"]
             if passing:
                 feedback = "\n\n以下场景对 null-stub 通过了（必须失败）：" + ", ".join(passing[:20])
                 continue
-            return {"suite": a["accepted_artifact"], "attempt": a["attempt_id"], "null_stub": ctrl, "tries": t + 1}
+            return {"suite": a["accepted_artifact"], "attempt": a["attempt_id"], "null_stub": ctrl, "tries": t + 1,
+                    "scenarios": manifest_of(sd)}
         return {"suite": None, "status": "BLOCKED", "detail": feedback}
 
     s = step(state, "S1-S2", s1_s2)
     if not s.get("suite"):
-        return g1_report(state)
+        return g1_report(state, None)
     suite_h = s["suite"]
-    public = [suite_h, "suite/", ["acceptance/public", "acceptance/fake-supervisor", "acceptance/mock-agent",
+    public = [suite_h, "suite/", ["acceptance/public", "acceptance/fake-supervisor", "acceptance/fake-evaluator",
                                   "acceptance/null-stub"], ()]
 
     def s3():
@@ -473,9 +760,15 @@ def g1():
 
         def s4(orch=orch, sd=sd):
             od = extract_cas(orch, "orch")
-            return {os.path.relpath(f, sd): run_scenario(sd, od, f)
-                    for f in suite_scenarios(sd, "public") + suite_scenarios(sd, "holdout")}
-        res = step(state, "S4-r%d" % rnd, s4)
+            rows = []
+            for f in suite_scenarios(sd, "public") + suite_scenarios(sd, "holdout"):
+                v = run_scenario(sd, od, f)
+                with open(f, "rb") as fh:
+                    rows.append({"scenario": os.path.relpath(f, sd), "sha256": sha_hex(fh.read()), "verdict": v.get("verdict"),
+                                 "failures": v.get("failures", [])[:10], "oracle": v.get("oracle")})
+            return {"orch": orch, "results": rows}
+        s4rec = step(state, "S4-r%d" % rnd, s4)
+        res = {r["scenario"]: r for r in s4rec["results"]}
 
         def s5(orch=orch, res=res):
             summary = {k: {"verdict": v.get("verdict"), "failures": v.get("failures", [])[:10]} for k, v in res.items()
@@ -504,7 +797,7 @@ def g1():
                                       "violations": oracle_fail[0]["oracle"]["violations"]})
                 else:
                     advisory.append({"id": it["id"], "claimed_category": it["claimed_category"]})
-            return {"attempt": a["attempt_id"], "confirmed": confirmed, "advisory": advisory}
+            return {"orch": orch, "attempt": a["attempt_id"], "confirmed": confirmed, "advisory": advisory}
         rv = step(state, "S5-r%d" % rnd, s5)
         failing = sorted(k for k, v in res.items() if v.get("verdict") != "pass")
         if not failing and not rv["confirmed"]:
@@ -525,7 +818,6 @@ def g1():
         if not fx.get("orch"):
             break
         orch = fx["orch"]
-        state["done"]["current_orch"] = orch
 
     def s7():
         pr = subprocess.run(["/usr/local/sbin/kb-probe", "integration"], capture_output=True, text=True)
@@ -547,41 +839,111 @@ def g1():
                 "e01_kind": "dual-agent handoff (build -> independent functional check -> review); no fix loop",
                 "e01_attempts": [b.get("attempt_id"), r.get("attempt_id") if r else None]}
     step(state, "S7", s7)
-    return g1_report(state)
+    return g1_report(state, frozen_for_state(state))
 
 
-def g1_report(state):
-    d = state["done"]
-    s4 = [v for k, v in sorted(d.items()) if k.startswith("S4-r")]
-    last = s4[-1] if s4 else {}
-    passed = sorted(k for k, v in last.items() if v.get("verdict") == "pass")
-    confirmed = [v for k, v in sorted(d.items()) if k.startswith("S5-r")]
+HASH_RE = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def manifest_of(suite_dir):
+    """The frozen suite's scenario list: every public and holdout scenario file with the SHA-256 of its bytes."""
+    rows = []
+    for f in suite_scenarios(suite_dir, "public") + suite_scenarios(suite_dir, "holdout"):
+        with open(f, "rb") as fh:
+            rows.append({"scenario": os.path.relpath(f, suite_dir), "sha256": sha_hex(fh.read())})
+    return rows
+
+
+def frozen_for_state(state):
+    """Recompute the manifest from the frozen suite object in CAS (not from anything the stages recorded)."""
+    suite = ((state.get("done") or {}).get("S1-S2") or {}).get("suite")
+    if not isinstance(suite, str) or not HASH_RE.fullmatch(suite):
+        return None
+    return manifest_of(extract_cas(suite, "suite_frozen"))
+
+
+def _rec(d, name):
+    r = d.get(name)
+    return r if isinstance(r, dict) else None
+
+
+def g1_stages(d):
+    """Required stage records for G1 (ADR-001 §6): S1-S2, S3, S7, and for n = the last scenario round: S4 and S5 for
+    rounds 0..n and S6 for rounds 0..n-1. Returns (required names, missing, unknown extras)."""
+    rounds = [int(k[4:]) for k in d if re.fullmatch(r"S4-r\d+", k)]
+    n = max(rounds) if rounds else 0
+    req = ["S1-S2", "S3", "S7"] + ["S4-r%d" % i for i in range(n + 1)] + ["S5-r%d" % i for i in range(n + 1)] + \
+          ["S6-r%d" % i for i in range(n)]
+    missing = [k for k in req if _rec(d, k) is None]
+    extra = sorted(k for k in d if re.fullmatch(r"S\d.*", k) and k not in req)
+    return req, n, missing, extra
+
+
+def g1_criteria(state, frozen, digest, tcb_errors):
+    """Every G1 condition on its own. A missing, duplicated or malformed record makes its conditions False."""
+    d = state.get("done") if isinstance(state.get("done"), dict) else {}
+    req, n, missing, extra = g1_stages(d)
+    s12, s3, s7 = _rec(d, "S1-S2") or {}, _rec(d, "S3") or {}, _rec(d, "S7") or {}
+    s4, s5 = _rec(d, "S4-r%d" % n) or {}, _rec(d, "S5-r%d" % n) or {}
+    suite = s12.get("suite")
+    frozen_ok = isinstance(frozen, list) and all(isinstance(x, dict) for x in frozen)
+    frozen_paths = sorted((x.get("scenario"), x.get("sha256")) for x in frozen) if frozen_ok else None
+    rows = s4.get("results")
+    rows = rows if isinstance(rows, list) and all(isinstance(x, dict) for x in rows) else None
+    null_stub = s12.get("null_stub")
+    chain_ok = True                      # the orchestrator under test is one chain: S3 -> S6-r0 -> S6-r1 ... and every
+    chain = []                           # S4/S5 record of a round names the orchestrator of that round
+    for i in range(n + 1):
+        o = s3.get("orch") if i == 0 else (_rec(d, "S6-r%d" % (i - 1)) or {}).get("orch")
+        chain.append(o)
+        for name in ("S4-r%d" % i, "S5-r%d" % i):
+            chain_ok = chain_ok and (_rec(d, name) or {}).get("orch") == o
+        chain_ok = chain_ok and isinstance(o, str) and bool(HASH_RE.fullmatch(o))
+    tcb = state.get("tcb") if isinstance(state.get("tcb"), dict) else {}
+    return {
+        "required_stages_complete": not missing and not extra,
+        "suite_verified": isinstance(suite, str) and bool(HASH_RE.fullmatch(suite)),
+        "null_stub_control_complete": frozen_ok and isinstance(null_stub, dict) and bool(frozen_paths)
+            and sorted(null_stub) == sorted(x[0] for x in frozen_paths) and all(v == "fail" for v in null_stub.values()),
+        "scenario_list_equals_frozen_suite": frozen_ok and rows is not None and bool(frozen_paths)
+            and sorted((r.get("scenario"), r.get("sha256")) for r in rows) == frozen_paths,
+        "all_scenarios_pass": bool(rows) and all(r.get("verdict") == "pass" for r in rows),
+        "oracle_ok_on_all_scenarios": bool(rows) and all((r.get("oracle") or {}).get("ok") is True for r in rows),
+        "no_open_confirmed_defects": isinstance(s5.get("confirmed"), list) and not s5["confirmed"],
+        "no_disputed_tests": isinstance(s3.get("disputes"), list) and not s3["disputes"],
+        "supervisor_real_probes": s7.get("supervisor_probes_rc") == 0 and not isinstance(s7.get("supervisor_probes_rc"), bool),
+        "e01_handoff_verified": s7.get("e01") == "VERIFIED",
+        "evidence_bound_to_one_orchestrator": chain_ok,
+        "evidence_current_with_tcb": not tcb_errors and bool(req) and all(tcb.get(k) == digest for k in req),
+    }, req, n, missing, extra, chain
+
+
+def g1_report(state, frozen=None):
+    d = state.get("done") if isinstance(state.get("done"), dict) else {}
+    snap, terrs = tcb_snapshot()
+    digest = tcb_digest(snap)
+    criteria, req, n, missing, extra, chain = g1_criteria(state, frozen, digest, terrs)
+    s12 = _rec(d, "S1-S2") or {}
+    s4 = _rec(d, "S4-r%d" % n) or {}
+    rows = s4.get("results") if isinstance(s4.get("results"), list) else []
+    rows = [r for r in rows if isinstance(r, dict)]
+    passed = sorted(r.get("scenario") for r in rows if r.get("verdict") == "pass")
+    s5 = _rec(d, "S5-r%d" % n) or {}
     rep = {
-        "suite": "VERIFIED" if (d.get("S1-S2") or {}).get("suite") else "BLOCKED",
-        "orchestrator_mock_acceptance": {"scenarios_total": len(last), "scenarios_pass": len(passed),
-                                         "pass": passed, "not_pass": sorted(set(last) - set(passed)),
-                                         "open_confirmed_defects": confirmed[-1]["confirmed"] if confirmed else []},
-        "supervisor_real_probes": "VERIFIED" if (d.get("S7") or {}).get("supervisor_probes_rc") == 0 else "NOT_VERIFIED",
-        "real_dual_agent_loop_via_relay": (d.get("S7") or {}).get("e01", "NOT_STARTED"),
+        "suite": "VERIFIED" if criteria["suite_verified"] else "BLOCKED",
+        "orchestrator_mock_acceptance": {"scenarios_total": len(rows), "scenarios_pass": len(passed), "pass": passed,
+                                         "not_pass": sorted(r.get("scenario") for r in rows if r.get("verdict") != "pass"),
+                                         "open_confirmed_defects": s5.get("confirmed") if isinstance(s5.get("confirmed"), list) else []},
+        "supervisor_real_probes": "VERIFIED" if criteria["supervisor_real_probes"] else "NOT_VERIFIED",
+        "real_dual_agent_loop_via_relay": (_rec(d, "S7") or {}).get("e01", "NOT_STARTED"),
         "orchestrator_with_real_supervisor": "NOT_STARTED (deferred by spec §8.2, R4-01)",
-        "disputes": (d.get("S3") or {}).get("disputes", []),
+        "disputes": (_rec(d, "S3") or {}).get("disputes", []),
         "generated_at": now(),
     }
-    oracle_ok = bool(last) and all((v.get("oracle") or {}).get("ok") is True for v in last.values())
-    open_defects = confirmed[-1]["confirmed"] if confirmed else []
-    criteria = {
-        "suite_verified": rep["suite"] == "VERIFIED",
-        "all_scenarios_pass": bool(last) and len(passed) == len(last),
-        "oracle_ok_on_all_scenarios": oracle_ok,
-        "no_open_confirmed_defects": not open_defects,
-        "no_disputed_tests": not rep["disputes"],
-        "supervisor_real_probes": rep["supervisor_real_probes"] == "VERIFIED",
-        "e01_handoff_verified": rep["real_dual_agent_loop_via_relay"] == "VERIFIED",
-    }
-    if d.get("S1-S2") and not d["S1-S2"].get("suite"):
+    if ("S1-S2" in d and not s12.get("suite")) or ("S3" in d and not (_rec(d, "S3") or {}).get("orch")):
         status = "G1_FAIL"
-    elif not d.get("S1-S2") or "S7" not in d:
-        status = "G1_INCOMPLETE"
+    elif not s12 or not criteria["required_stages_complete"] or not criteria["evidence_current_with_tcb"]:
+        status = "G1_INCOMPLETE"        # missing evidence, or evidence from another TCB version: it must be (re)run
     else:
         status = "G1_PASS" if all(criteria.values()) else "G1_FAIL"
     rep["verification_labels"] = {
@@ -592,9 +954,14 @@ def g1_report(state):
         "SCENARIO_ASSERTED_ONLY (not trusted-verified)": "every other acceptance property, e.g. crash-recovery outcomes, "
                                                         "retry counts, quota handling, deadline guard, STOP/HALT behaviour",
     }
-    gate = {"status": status, "criteria": criteria, "generated_at": now(),
+    gate = {"gate": "g1-gate", "status": status, "criteria": criteria, "generated_at": now(),
+            "tcb_digest": digest, "tcb_files": snap,
+            "binding": {"suite": s12.get("suite"), "orchestrator_artifact": chain[-1] if chain else None,
+                        "scenarios": frozen if isinstance(frozen, list) else None,
+                        "evidence": {k: sha_hex(canon(d[k])) for k in req if k in d}},
             "note": "orchestrator with real supervisor is NOT_STARTED by decision and does not affect this gate"}
     os.makedirs(EXPORT, mode=0o700, exist_ok=True)
+    os.makedirs(KB + "/reports", mode=0o700, exist_ok=True)
     fsync_write(KB + "/reports/g1-gate.json", json.dumps(gate, sort_keys=True).encode())
     rep["gate"] = gate
     fsync_write(EXPORT + "/g1-report.json", json.dumps(rep, sort_keys=True, ensure_ascii=False, indent=1).encode())
@@ -604,13 +971,25 @@ def g1_report(state):
 
 # ------------------------------------------------------------------ G2 + pilot (spec §8.3, §8.4)
 def g2():
-    if (jload(KB + "/reports/g1-gate.json") or {}).get("status") != "G1_PASS":
-        raise Stop("G2 requires G1_PASS (reports/g1-gate.json)")
-    state = jload(RELAY + "/g2-state.json") or {"tasks": {}, "authored": {}}
+    # ADR-001 §6: Development Set authoring no longer waits for the orchestrator (G1); it needs the relay conditions that
+    # do not depend on the Development Set itself (the set is what this step produces).
+    pre = relay_gate_eval(skip_devset=True)
+    bad = sorted(k for k, v in pre["criteria"].items() if not v)
+    if bad or pre["status"] != "RELAY_PASS":
+        raise Stop("G2 requires the relay conditions: %s" % (", ".join(bad) or "no provider cleared"))
+    os.makedirs(RELAY, mode=0o700, exist_ok=True)
+    state = jload_obj(RELAY + "/g2-state.json", {"tasks": {}, "authored": {}})
     text = ("在 tasks/<task_id>/ 下编写 3 个 §8.3 格式的 Development Set 任务包（结构孪生，禁止使用真实私有数据）。"
             "每个任务必须附参考正确解与至少一个错误解。")
     for adapter, role in (("claude", "claude-code"), ("codex", "codex")):
         if adapter in state["authored"]:
+            continue
+        live = relay_gate_eval(skip_devset=True)         # "at least one provider cleared" only starts the stage: check THIS launch
+        badc = sorted(k for k, v in live["criteria"].items() if not v)
+        if badc:
+            raise Stop("G2 requires the relay conditions: %s" % ", ".join(badc))
+        if live["providers"][adapter]["status"] != "PASS":
+            uncovered("g2", adapter, "provider not cleared by C01-C08 or disabled")
             continue
         a = run_attempt("g2", adapter, build_input("g2", role, text), TIMEOUT["author"], "benchmark", large=True)
         state["authored"][adapter] = a.get("accepted_artifact")
@@ -648,7 +1027,6 @@ def g2():
               "meets_minimum": len(valid) >= 6}
     body = json.dumps(devset, sort_keys=True).encode()
     fsync_write(KB + "/devset.json", body)
-    import hashlib
     fsync_write(KB + "/devset.sha256", hashlib.sha256(body).hexdigest().encode())
     print(json.dumps({"valid_tasks": len(valid), "total": len(state["tasks"])}))
 
@@ -666,19 +1044,11 @@ def judge_driver_run(task_dir, solution_dir, expected=None):
 
 
 def pilot(repeats=1):
-    import hashlib
-    if (jload(KB + "/reports/g1-gate.json") or {}).get("status") != "G1_PASS":
-        raise Stop("pilot requires G1_PASS")
-    try:
-        body = open(KB + "/devset.json", "rb").read()
-        frozen_hash = open(KB + "/devset.sha256").read().strip()
-    except OSError:
-        raise Stop("pilot requires a frozen Development Set (run g2 first)")
-    devset = json.loads(body)
-    if hashlib.sha256(body).hexdigest() != frozen_hash or devset.get("frozen") is not True:
-        raise Stop("Development Set changed after freezing")
-    if not devset["tasks"] or not all(v.get("valid") is True for v in devset["tasks"].values()):
-        raise Stop("Development Set empty or contains tasks without a passing self-test")
+    errs = devset_errors()
+    if errs:
+        raise Stop(errs[0])
+    require_gate("relay-gate")           # ADR-001 §6: the Pilot prerequisite; stale after any TCB / policy / devset change
+    devset = json.loads(open(KB + "/devset.json", "rb").read())
     results_path = RELAY + "/pilot-results.jsonl"
     done = set()
     if os.path.exists(results_path):
@@ -694,6 +1064,11 @@ def pilot(repeats=1):
         for adapter in ("claude", "codex"):
             for rep_i in range(repeats):
                 if (key, adapter, rep_i) in done:
+                    continue
+                try:
+                    require_gate("relay-gate", provider=adapter)
+                except NotCleared as e:
+                    uncovered("pilot", adapter, str(e))
                     continue
                 inp = os.path.join(RELAY, "inputs", "pilot-%s.tar" % secrets.token_hex(4))
                 with tarfile.open(inp, "w", format=tarfile.GNU_FORMAT) as tf:
@@ -775,7 +1150,6 @@ def pilot_report():
 
 
 def compute_policy_hash(path):
-    import hashlib
     with open(path, "rb") as f:
         obj = json.loads(f.read(), object_pairs_hook=_no_dup, parse_constant=_no_const, parse_float=_no_float)
     obj = {k: v for k, v in obj.items() if k != "approval"}
@@ -800,6 +1174,13 @@ def _no_const(c):
     raise ValueError("non-standard number")
 
 
+def _finite_float(s):
+    v = float(s)
+    if not math.isfinite(v):                  # 1e999 is lexically a valid JSON number but parses to Infinity
+        raise ValueError("non-finite number " + s)
+    return v
+
+
 def _no_float(s):
     raise ValueError("float not allowed")
 
@@ -817,8 +1198,11 @@ def main(argv):
             g2()
         elif cmd == "pilot":
             pilot(int(argv[1]) if len(argv) > 1 else 1)
+        elif cmd == "relay-gate":
+            relay_gate()
         elif cmd == "report":
-            g1_report(jload(RELAY + "/g1-state.json") or {"done": {}})
+            st = jload_obj(RELAY + "/g1-state.json", {"done": {}})
+            g1_report(st, frozen_for_state(st))
             pilot_report()
         elif cmd == "policy-hash" and len(argv) == 2:
             policy_hash(argv[1])
