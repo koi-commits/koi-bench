@@ -1,6 +1,7 @@
 # koi-bench host script v0.1.0-rc5. NOT yet run on a real machine; no PowerShell parser was available
 # to check it (see CHANGES). Run as your NORMAL Windows user (not Administrator):
-#   powershell -ExecutionPolicy Bypass -File D:\koi-bench\g0\g0-host.ps1 -Stage G0a
+#   powershell -ExecutionPolicy Bypass -File <root>\g0\g0-host.ps1 -Stage G0a
+# <root> is the parent of this script's folder; reports\ and wsl\ are created under it.
 # Stages: G0a (install + offline probes, no logins, no model calls) -> G0b (logins + a few model calls)
 #         -> Authorize -Tier engineering|benchmark -> RunG1 / RunG2 / RunPilot -> Export.  Halt stops everything.
 # Never: touch other WSL distros, run "wsl --shutdown", edit .wslconfig, read existing Claude Code / Codex
@@ -16,7 +17,7 @@ $ErrorActionPreference = 'Stop'
 $env:WSL_UTF8 = '1'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $Distro  = 'kb-lab'
-$Root    = 'D:\koi-bench'
+$Root    = Split-Path $PSScriptRoot -Parent
 $G0Dir   = Join-Path $Root 'g0'
 $Reports = Join-Path $Root 'reports'
 $VmDir   = Join-Path $Root 'wsl\kb-lab'
@@ -57,6 +58,17 @@ function Confirm([string]$word, [string[]]$lines) {
     $ans = Read-Host "Type $word to continue (anything else stops)"
     if ($ans -cne $word) { Fail 'not confirmed by koi' }
 }
+function RootAllowed([string]$p) {
+    # The root ends up inside a quoted bash command run as root in kb-lab: local drive paths with plain names only.
+    return $p -match '^[A-Za-z]:(\\[\p{L}\p{Nd} ._()-]*)*$'
+}
+function ExportG0Status {
+    # Read-only copy. No stderr redirection: under 'Stop', Windows PowerShell 5.1 turns a redirected warning into an error.
+    $raw = (& wsl.exe -d $Distro -u root -- cat /var/lib/kb/reports/g0-status.json) -join "`n"
+    if ($LASTEXITCODE -eq 0) {
+        [IO.File]::WriteAllText((Join-Path $Reports 'g0-status.json'), $raw, (New-Object Text.UTF8Encoding $false))
+    }
+}
 function G0Status {
     $raw = (& wsl.exe -d $Distro -u root -- cat /var/lib/kb/reports/g0-status.json 2>$null) -join "`n"
     if ($LASTEXITCODE -ne 0 -or -not $raw) { return $null }
@@ -93,6 +105,8 @@ function ReadProviderLimit([string]$who) {
 
 if ($Stage -eq 'G0a') {
     Step 'Preflight (read-only)'
+    Write-Host "Root: $Root"
+    if (-not (RootAllowed $Root)) { Fail "unsupported root path: $Root (local drive; letters, digits, spaces and . _ ( ) - only)" }
     foreach ($f in $Required) { if (-not (Test-Path (Join-Path $G0Dir $f))) { Fail "missing $f in $G0Dir" } }
     New-Item -ItemType Directory -Force -Path $Reports | Out-Null
     $ver = & wsl.exe --version
@@ -103,7 +117,7 @@ if ($Stage -eq 'G0a') {
 
     Step 'Authorization tier 1: environment preparation'
     Confirm 'YES-G0A' @(
-        'This creates a NEW WSL distro "kb-lab" under D:\koi-bench\wsl, installs Ubuntu packages and two',
+        "This creates a NEW WSL distro `"kb-lab`" under $Root\wsl, installs Ubuntu packages and two",
         'pinned agent CLIs inside it, and runs offline boundary probes. It makes NO model calls and needs NO login.',
         'It does not touch your other distros, D:\Claude, D:\Codex, or any existing configuration.')
     $claudeExp = ReadProviderLimit 'Claude'
@@ -153,7 +167,7 @@ if ($Stage -eq 'G0a') {
 
     Step 'Offline probes (no model calls)'
     $rc = InKbRc '/usr/local/sbin/kb-probe offline'
-    if (-not ($rc -is [int]) -or $rc -ne 0) { $null = InKbRc '/usr/local/sbin/kb-probe summary'; Export; Fail 'offline probes did not all pass; G0b will not run. Send reports\g0-summary.txt back.' }
+    if (-not ($rc -is [int]) -or $rc -ne 0) { $null = InKbRc '/usr/local/sbin/kb-probe summary'; Export; ExportG0Status; Fail 'offline probes did not all pass; G0b will not run. Send reports\g0-summary.txt back.' }
 
     Step 'Idle-lifetime probe (about 2 minutes)'
     InKb '/usr/local/sbin/kb-probe idle-start'
@@ -161,6 +175,7 @@ if ($Stage -eq 'G0a') {
     $null = InKbRc '/usr/local/sbin/kb-probe idle-check'
     $null = InKbRc '/usr/local/sbin/kb-probe summary'
     Export
+    ExportG0Status
     $st = G0Status
     if (-not $st -or $st.status -ne 'G0A_PASS') { Fail 'G0a did not pass; see reports\g0-summary.txt' }
     Write-Host "`nG0a PASSED. Send reports\g0-summary.txt back to the chat before running -Stage G0b." -ForegroundColor Green

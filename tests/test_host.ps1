@@ -11,7 +11,7 @@ Write-Host 'PASS parse g0-host.ps1'
 
 $Distro = 'kb-lab'
 $funcs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
-foreach ($f in $funcs) { if ($f.Name -in @('InKbRc', 'Fail', 'HaltVerdict')) { Invoke-Expression $f.Extent.Text } }
+foreach ($f in $funcs) { if ($f.Name -in @('InKbRc', 'Fail', 'HaltVerdict', 'RootAllowed')) { Invoke-Expression $f.Extent.Text } }
 
 $script:MockCode = 0
 function wsl.exe { 'line one'; 'line two'; 'PASS something'; '{"json":1}'; $global:LASTEXITCODE = $script:MockCode }
@@ -58,4 +58,14 @@ foreach ($c in $cases) {
     Write-Host ("{0} HaltVerdict: {1} -> {2}" -f ($(if ($ok) {'PASS'} else {'FAIL'})), $c.n, $got)
     if (-not $ok) { $fails++ }
 }
+# S06: the root is derived from the script location and must be safe to place inside a bash command
+foreach ($c in @(@('D:\koi-bench', $true), @('D:\', $true), @('D:\Claude\koi-bench (2)', $true),
+                 @("C:\Users\o'x\koi-bench", $false), @('D:\a$(id)', $false), @('D:\a`id`', $false),
+                 @('D:\a;b', $false), @('\\server\share\koi-bench', $false))) {
+    $got = RootAllowed $c[0]
+    $ok = $got -eq $c[1]
+    Write-Host ("{0} RootAllowed {1} -> {2}" -f ($(if ($ok) {'PASS'} else {'FAIL'})), $c[0], $got)
+    if (-not $ok) { $fails++ }
+}
+
 exit $fails

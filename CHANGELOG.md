@@ -1,3 +1,14 @@
+# rc5 之后的可信基修订
+
+## S06：首次实机 G0a 失败后的修复（尚未实机复跑）
+
+| 问题 | 修复 | 文件 |
+|---|---|---|
+| `main()` 的 umask 077 使 `mkdir(d, 0o711)` 建出 0700，agent 与 kb-sbx 进不了工作目录，prepare 和 sbx-run 解包失败 | 创建后显式 `chmod`；`kb-evaltool extract` 的 0755/0644 同样处理 | g0/kb-supervisor, g0/lib/kb_evaltool.py |
+| 解包与 `systemd-run` 的失败原因丢失 | stderr 转义、截断到 4096 字节后写入 `prepare_failed`、`extract_failed`、`launch_failed` | g0/kb-supervisor |
+| apt 的 Node 18 低于 claude-code 声明的 `>=22` | 改装固定版本 Node 22.24.0 官方 tarball，校验 SHA-256；位于 `/opt/kb/node` | g0/kb-provision.sh |
+| 宿主脚本根目录写死；`g0-status.json` 未导出 | 根目录取脚本所在目录的上一级并检查字符；G0a 结束时导出 `g0-status.json` | g0/g0-host.ps1 |
+
 # koi-bench v0.1.0-rc5 CHANGELOG（rc4 → rc5，只修缺陷，不改架构）
 
 | 缺陷 | 修复 | 文件 | 验证程度 |

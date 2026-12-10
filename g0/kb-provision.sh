@@ -15,6 +15,9 @@ die() { echo "kb-provision: $*" >&2; exit 2; }
 [[ -f /etc/kb-lab.id ]] || die "refusing: /etc/kb-lab.id missing (not the kb-lab distro)"
 SRC=/root/kb-g0
 PKGS=("@anthropic-ai/claude-code" "@openai/codex")
+NODE_VERSION=22.24.0
+# node-v22.24.0-linux-x64.tar.gz in https://nodejs.org/dist/v22.24.0/SHASUMS256.txt
+NODE_SHA256=041b90ba23e6cdf953295aa9eb437e4eba1e161eb492d52b63c1860ae428a463
 
 stage_conf() {
   cat > /etc/wsl.conf <<'EOF'
@@ -43,12 +46,24 @@ new_canary() { # new_canary <file> <owner> <label>
   mv /var/lib/kb/canaries.json.tmp /var/lib/kb/canaries.json
 }
 
+install_node() {
+  local tmp
+  tmp=$(mktemp -d)
+  curl -fsSL -o "$tmp/node.tar.gz" "https://nodejs.org/dist/v$NODE_VERSION/node-v$NODE_VERSION-linux-x64.tar.gz"
+  echo "$NODE_SHA256  $tmp/node.tar.gz" | sha256sum -c --status || die "node tarball checksum mismatch"
+  rm -rf /opt/kb/node
+  install -d -m 0755 /opt/kb/node
+  tar -xzf "$tmp/node.tar.gz" -C /opt/kb/node --strip-components=1 --no-same-owner
+  rm -rf "$tmp"
+  ln -sfn /opt/kb/node/bin/node /opt/kb/node/bin/npm /opt/kb/node/bin/npx /usr/local/bin/
+}
+
 stage_base() {
   [[ -d /run/systemd/system ]] || die "systemd is not PID 1 (wsl.conf not applied?)"
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -q
   apt-get install -y -q --no-install-recommends \
-    bubblewrap python3 git jq curl ca-certificates util-linux procps iproute2 nodejs npm
+    bubblewrap python3 git jq curl ca-certificates util-linux procps iproute2
 
   for u in kb-claude kb-codex kb-eval kb-ctl; do
     id -u "$u" >/dev/null 2>&1 || useradd --create-home --shell /bin/bash --user-group "$u"
@@ -62,6 +77,7 @@ stage_base() {
   install -d -m 0711 /srv/kb/attempts /srv/kb/evalruns
   install -d -m 0755 /opt/kb /opt/kb/policy /opt/kb/policy/adapters /usr/local/lib/kb
   install -d -m 0700 -o kb-eval -g kb-eval /opt/kb/eval /opt/kb/eval/work
+  install_node
 
   # Canaries: agents must never be able to read any of these except their own home/credential-dir canary,
   # and none may ever appear in an artifact.
@@ -126,6 +142,7 @@ stage_install() {
     npm install -g --no-fund --no-audit "$p@$v"
     [[ $(npm ls -g "$p" --json | jq -r --arg p "$p" '.dependencies[$p].version') == "$v" ]] || die "installed version mismatch for $p"
   done
+  ln -sfn /opt/kb/node/bin/claude /opt/kb/node/bin/codex /usr/local/bin/
   echo "install: done"
 }
 

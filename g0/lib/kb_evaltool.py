@@ -385,6 +385,14 @@ def write_repack(path, deliverable, data_store):
     os.replace(tmp, path)
 
 
+def make_dirs_below(dest, target):
+    """Create target below dest with 0755 on every level; the inherited umask (077) would narrow it (S06)."""
+    os.makedirs(target, exist_ok=True)
+    while target != dest:
+        os.chmod(target, 0o755)
+        target = os.path.dirname(target)
+
+
 def cmd_extract(args):
     """Extract a tar produced by inspect --repack. Names are re-validated; only files and dirs."""
     dest = os.path.realpath(args.dest)
@@ -400,12 +408,14 @@ def cmd_extract(args):
                 out({"ok": False, "reason": "escape"})
                 return 1
             if m.isdir():
-                os.makedirs(target, mode=0o755, exist_ok=True)
+                make_dirs_below(dest, target)
                 continue
-            os.makedirs(os.path.dirname(target), mode=0o755, exist_ok=True)
-            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o755 if m.mode & 0o111 else 0o644)
+            make_dirs_below(dest, os.path.dirname(target))
+            mode = 0o755 if m.mode & 0o111 else 0o644
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
             with os.fdopen(fd, "wb") as f:
                 f.write(tf.extractfile(m).read())
+            os.chmod(target, mode)
             n += 1
     out({"ok": True, "files": n})
     return 0
