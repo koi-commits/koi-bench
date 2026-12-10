@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import sys
 from tempfile import NamedTemporaryFile
 
@@ -27,6 +28,8 @@ LIMIT_MINIMA = {
 ADAPTERS = ("claude", "codex")
 RECIPES = ("build-review-verify-v1", "single-v1")
 HASH_REF = re.compile(r"sha256:[0-9a-f]{64}")
+BYTE_HASH = re.compile(r"[0-9a-f]{64}")
+PROMOTION_SLOT = re.compile(r"(?:build|verify|review|fix|promote|final)#(?:0|[1-9][0-9]*)")
 DEADLINE = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]"
     r"(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
@@ -261,6 +264,80 @@ class StateError(ValueError):
     """Invalid input to a state operation."""
 
 
+class CasError(StateError):
+    """A rejected artifact or inconsistent CAS object."""
+
+
+class CasIntegrityError(CasError):
+    """A recorded CAS object is missing or its content disagrees."""
+
+
+INSPECT_FIELDS = (
+    "ok", "reasons", "source_sha256", "canonical_hash", "repacked_path", "repacked_sha256",
+    "claim_status", "claim", "findings_status", "security_alerts",
+)
+
+
+def is_hash(value, pattern=BYTE_HASH):
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def absolute_path(value):
+    return isinstance(value, str) and "\0" not in value and Path(value).is_absolute()
+
+
+def read_inspect(raw):
+    """Validate the evaluator's ADR-002 B1 envelope without interpreting Agent claims."""
+    try:
+        obj = strict_loads(raw)
+    except ManifestError as exc:
+        raise CasError("invalid inspect JSON") from exc
+    if field_errors(obj, INSPECT_FIELDS, "B1", "inspect response"):
+        raise CasError("invalid inspect fields")
+    if (type(obj["ok"]) is not bool or not isinstance(obj["reasons"], list)
+            or any(not isinstance(reason, str) for reason in obj["reasons"])
+            or obj["ok"] == bool(obj["reasons"]) or not is_hash(obj["source_sha256"])):
+        raise CasError("invalid inspect decision or source hash")
+    claim_status = obj["claim_status"]
+    if (claim_status not in ("valid", "absent", "malformed")
+            or (not isinstance(obj["claim"], dict) if claim_status == "valid" else obj["claim"] is not None)
+            or obj["findings_status"] not in ("valid", "absent", "malformed")):
+        raise CasError("invalid inspect claim or findings status")
+    alerts = obj["security_alerts"]
+    if (not isinstance(alerts, list) or (obj["ok"] and alerts)
+            or any(not isinstance(alert, dict) or alert.keys() != {"kind", "detail"}
+                   or alert["kind"] not in ("canary_hit", "secret_fingerprint_hit", "other")
+                   or not isinstance(alert["detail"], str) for alert in alerts)):
+        raise CasError("invalid inspect security alerts")
+    if obj["ok"]:
+        if (not is_hash(obj["canonical_hash"], HASH_REF) or not absolute_path(obj["repacked_path"])
+                or not is_hash(obj["repacked_sha256"])):
+            raise CasError("invalid inspect repack")
+    elif any(obj[key] is not None for key in ("canonical_hash", "repacked_path", "repacked_sha256")):
+        raise CasError("rejected inspect response contains a repack")
+    return obj
+
+
+def digest_file(path, output=None):
+    digest = hashlib.sha256()
+    size = 0
+    with open(path, "rb") as source:
+        for chunk in iter(lambda: source.read(1 << 20), b""):
+            digest.update(chunk)
+            size += len(chunk)
+            if output is not None:
+                output.write(chunk)
+    return digest.hexdigest(), size
+
+
+CAS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS cas_objects (
+    artifact_hash TEXT NOT NULL PRIMARY KEY,
+    bytes_sha256 TEXT NOT NULL
+);
+"""
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
     job_id TEXT NOT NULL PRIMARY KEY,
@@ -361,17 +438,17 @@ class State:
         self.registrations.mkdir(parents=True, exist_ok=True)
         with self.connection() as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1):
+            if version not in (0, 1, 2):
                 raise StateError("unsupported database schema")
-            if version == 0:
+            if version < 2:
                 with db:
-                    db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
+                    db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + CAS_SCHEMA)
                     # Another process may have initialized while this writer waited.
                     if db.execute("PRAGMA user_version").fetchone()[0] == 0:
                         self.import_registrations(db)
-                        db.execute("PRAGMA user_version = 1")
                         sync_directory(self.root)
                         sync_directory(self.root.parent)
+                    db.execute("PRAGMA user_version = 2")
 
     @contextmanager
     def connection(self, begin=None):
@@ -434,21 +511,24 @@ class State:
     def set_job_status(self, job_id, status):
         if not isinstance(status, str) or status not in JOB_STATUSES:
             raise StateError("invalid job status")
-        kind = status.partition("(")[0]
         with self.connection("BEGIN IMMEDIATE") as db:
-            job = self.job(db, job_id)
-            previous = job["status"]
-            prev_kind = previous.partition("(")[0]
-            recorded_promotion = db.execute("SELECT 1 FROM promotions WHERE job_id = ?",
-                                            (job_id,)).fetchone() is not None
-            recovery = (status in ("quarantined(integrity)", "quarantined(logic_error)")
-                        and recorded_promotion and prev_kind not in ("queued", "quarantined"))
-            if kind not in JOB_TRANSITIONS[prev_kind] and not recovery:
-                raise StateError(f"illegal job transition {previous} -> {status}")
-            if kind == "promoted" and (job["stage"] != "promote" or not recorded_promotion):
-                raise StateError("promotion requires a committed promotion record in the promote stage")
-            db.execute("UPDATE jobs SET status = ? WHERE job_id = ?", (status, job_id))
-            self.append_event(db, job_id, "job_status_changed", previous=previous, status=status)
+            self._set_job_status(db, self.job(db, job_id), status)
+
+    def _set_job_status(self, db, job, status):
+        job_id, previous = job["job_id"], job["status"]
+        kind, prev_kind = status.partition("(")[0], previous.partition("(")[0]
+        promotions = db.execute("SELECT * FROM promotions WHERE job_id = ?", (job_id,)).fetchall()
+        recovery = (status in ("quarantined(integrity)", "quarantined(logic_error)")
+                    and promotions and prev_kind not in ("queued", "quarantined"))
+        if kind not in JOB_TRANSITIONS[prev_kind] and not recovery:
+            raise StateError(f"illegal job transition {previous} -> {status}")
+        if kind == "promoted" and (job["stage"] != "promote" or not any(
+            row["slot"].startswith("final#") and self._has_pass(db, job, row["attempt_id"], row["artifact_hash"])
+            for row in promotions
+        )):
+            raise StateError("promotion requires a committed final promotion with a bound PASS in the promote stage")
+        db.execute("UPDATE jobs SET status = ? WHERE job_id = ?", (status, job_id))
+        self.append_event(db, job_id, "job_status_changed", previous=previous, status=status)
 
     def advance_stage(self, job_id, stage):
         with self.connection("BEGIN IMMEDIATE") as db:
@@ -547,6 +627,183 @@ class State:
                        (failure_category, attempt_id))
             self.append_event(db, row["job_id"], "attempt_failure_recorded", attempt_id=attempt_id,
                               failure_category=failure_category)
+
+    def cas_path(self, artifact_hash):
+        if not is_hash(artifact_hash, HASH_REF):
+            raise CasError("invalid canonical artifact hash")
+        digest = artifact_hash[7:]
+        return self.root / "cas" / "sha256" / digest[:2] / digest
+
+    @staticmethod
+    def _cas_directories(path):
+        return path.parent, path.parent.parent, path.parent.parent.parent
+
+    def _cas_file_ok(self, path):
+        return (not any(p.is_symlink() for p in (path, *self._cas_directories(path)))
+                and path.is_file() and not stat.S_IMODE(path.stat().st_mode) & 0o222)
+
+    def _check_cas(self, db, artifact_hash):
+        path = self.cas_path(artifact_hash)
+        row = db.execute("SELECT bytes_sha256 FROM cas_objects WHERE artifact_hash = ?",
+                         (artifact_hash,)).fetchone()
+        try:
+            if row is None or not self._cas_file_ok(path):
+                raise CasIntegrityError("missing or invalid CAS object")
+            if digest_file(path)[0] != row["bytes_sha256"]:
+                raise CasIntegrityError("CAS byte hash mismatch")
+        except FileNotFoundError as exc:
+            raise CasIntegrityError("missing CAS object") from exc
+        return path, row["bytes_sha256"]
+
+    def store_cas(self, collect, inspect_json):
+        """Store only a verified repack. A stored object alone is audit evidence."""
+        fields = ("status", "bytes", "sha256", "rejected_count", "artifact_path")
+        if (field_errors(collect, fields, "A", "collect response") or collect["status"] != "ok"
+                or type(collect["bytes"]) is not int or collect["bytes"] < 0
+                or type(collect["rejected_count"]) is not int or collect["rejected_count"] != 0
+                or not is_hash(collect["sha256"]) or not absolute_path(collect["artifact_path"])):
+            raise CasError("collect did not return an admissible artifact")
+        inspected = read_inspect(inspect_json)
+        if not inspected["ok"] or inspected["source_sha256"] != collect["sha256"]:
+            raise CasError("inspect rejected the artifact or source hash disagrees with collect")
+        artifact_hash = inspected["canonical_hash"]
+        expected = inspected["repacked_sha256"]
+        path = self.cas_path(artifact_hash)
+        try:
+            if digest_file(collect["artifact_path"]) != (collect["sha256"], collect["bytes"]):
+                raise CasError("collect bytes or hash changed")
+            with self.connection("BEGIN IMMEDIATE") as db:
+                dirs = self._cas_directories(path)
+                if any(p.is_symlink() for p in (path, *dirs)):
+                    raise CasError("invalid CAS path")
+                if path.exists():
+                    if (not self._cas_file_ok(path) or digest_file(path)[0] != expected
+                            or digest_file(inspected["repacked_path"])[0] != expected):
+                        raise CasError("existing CAS object or repack differs")
+                else:
+                    # A missing indexed object is evidence of loss, even if a new copy is available.
+                    if db.execute("SELECT 1 FROM cas_objects WHERE artifact_hash = ?", (artifact_hash,)).fetchone():
+                        raise CasIntegrityError("indexed CAS object is missing")
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    self._write_cas(path, inspected["repacked_path"], expected)
+                for directory in (*dirs, self.root):
+                    sync_directory(directory)
+                row = db.execute("SELECT bytes_sha256 FROM cas_objects WHERE artifact_hash = ?",
+                                 (artifact_hash,)).fetchone()
+                if row is not None and row["bytes_sha256"] != expected:
+                    raise CasIntegrityError("indexed CAS hash disagrees with repack")
+                db.execute("INSERT OR IGNORE INTO cas_objects VALUES (?, ?)", (artifact_hash, expected))
+        except CasError:
+            raise
+        except (OSError, ValueError) as exc:
+            raise CasError("could not read or store artifact bytes") from exc
+        return artifact_hash
+
+    @staticmethod
+    def _write_cas(path, repack, expected):
+        stream = NamedTemporaryFile(dir=path.parent, delete=False)
+        temp = Path(stream.name)
+        try:
+            with stream:
+                if digest_file(repack, stream)[0] != expected:
+                    raise CasError("repacked byte hash mismatch")
+                stream.flush()
+                os.chmod(temp, 0o444)
+                os.fsync(stream.fileno())
+            os.replace(temp, path)
+        finally:
+            if temp.exists():
+                if os.name == "nt":
+                    os.chmod(temp, 0o600)
+                temp.unlink()
+
+    @staticmethod
+    def _has_pass(db, job, attempt_id, artifact_hash):
+        evaluator_id = strict_loads(job["manifest"])["evaluator_id"]
+        return db.execute(
+            """SELECT 1 FROM verifications
+               WHERE job_id = ? AND attempt_id = ? AND artifact_hash = ? AND evaluator_id = ?
+                 AND status = 'pass' AND typeof(checks_total) = 'integer'
+                 AND checks_total > 0 AND checks_passed = checks_total""",
+            (job["job_id"], attempt_id, artifact_hash, evaluator_id),
+        ).fetchone() is not None
+
+    def promote(self, job_id, slot, attempt_id, artifact_hash):
+        """Commit a bound, verified promotion or quarantine a conflicting slot."""
+        if not isinstance(slot, str) or not PROMOTION_SLOT.fullmatch(slot):
+            raise CasError("invalid promotion slot")
+        if not isinstance(attempt_id, str) or not ATTEMPT_ID.fullmatch(attempt_id):
+            raise CasError("invalid promotion attempt")
+        if not is_hash(artifact_hash, HASH_REF):
+            raise CasError("invalid canonical artifact hash")
+        with self.connection("BEGIN IMMEDIATE") as db:
+            job = self.job(db, job_id)
+            current = db.execute("SELECT * FROM promotions WHERE job_id = ? AND slot = ?",
+                                 (job_id, slot)).fetchone()
+            if job["status"].startswith("quarantined("):
+                raise CasError("job is quarantined")
+            duplicate = current is not None and current["artifact_hash"] == artifact_hash
+            bound_attempt = current["attempt_id"] if duplicate else attempt_id
+            attempt = db.execute(
+                """SELECT 1 FROM attempts
+                   WHERE job_id = ? AND attempt_id = ? AND status = 'collected'
+                     AND claim_status = 'valid' AND service_result = 'success' AND artifact_hash = ?""",
+                (job_id, bound_attempt, artifact_hash),
+            ).fetchone()
+            if attempt is None or not self._has_pass(db, job, bound_attempt, artifact_hash):
+                raise CasError("promotion requires an accepted attempt with a bound PASS")
+            self._check_cas(db, artifact_hash)
+            if duplicate:
+                return {"status": "ok", "deduplicated": True}
+            if current is not None:
+                self._set_job_status(db, job, "quarantined(logic_error)")
+                return {"status": "quarantined(logic_error)", "deduplicated": False}
+            if job["status"] != "active":
+                raise CasError("a new promotion requires an active job")
+            db.execute("INSERT INTO promotions VALUES (?, ?, ?, ?)", (job_id, slot, artifact_hash, attempt_id))
+            self.append_event(db, job_id, "artifact_promoted", slot=slot, attempt_id=attempt_id,
+                              artifact_hash=artifact_hash)
+            return {"status": "ok", "deduplicated": False}
+
+    def recover_cas(self, inspect):
+        """Report orphans and quarantine jobs with missing or changed promoted objects."""
+        with self.connection("BEGIN IMMEDIATE") as db:
+            promoted = {row[0] for row in db.execute("SELECT DISTINCT artifact_hash FROM promotions")}
+            mismatched = set()
+            for artifact_hash in sorted(promoted):
+                try:
+                    path, digest = self._check_cas(db, artifact_hash)
+                    inspected = read_inspect(inspect(path))
+                    if inspected["source_sha256"] != digest or (
+                        inspected["ok"] and inspected["canonical_hash"] != artifact_hash
+                    ):
+                        raise CasIntegrityError("CAS inspect disagrees with recorded hashes")
+                    if not inspected["ok"]:
+                        raise CasError("CAS inspect rejected a recorded object")
+                    self._check_cas(db, artifact_hash)
+                except CasIntegrityError:
+                    mismatched.add(artifact_hash)
+            affected = set()
+            for row in db.execute("SELECT DISTINCT job_id, artifact_hash FROM promotions ORDER BY job_id"):
+                if row["artifact_hash"] not in mismatched or row["job_id"] in affected:
+                    continue
+                job = self.job(db, row["job_id"])
+                if not job["status"].startswith("quarantined("):
+                    self._set_job_status(db, job, "quarantined(integrity)")
+                affected.add(row["job_id"])
+            directory = self.root / "cas" / "sha256"
+            orphans = []
+            if directory.is_dir() and not directory.is_symlink() and not directory.parent.is_symlink():
+                for prefix in directory.iterdir():
+                    if not re.fullmatch(r"[0-9a-f]{2}", prefix.name) or prefix.is_symlink() or not prefix.is_dir():
+                        continue
+                    for path in prefix.iterdir():
+                        ref = "sha256:" + path.name
+                        if (is_hash(path.name) and prefix.name == path.name[:2]
+                                and not path.is_symlink() and path.is_file() and ref not in promoted):
+                            orphans.append(ref)
+            orphans.sort()
+            return {"orphan_objects": orphans, "affected_jobs": sorted(affected)}
 
     def record_halt_status(self, confirmed):
         """Record a trusted HALT observation for status, without initiating HALT."""

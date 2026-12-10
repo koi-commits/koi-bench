@@ -233,6 +233,7 @@ class StateTests(unittest.TestCase):
     def test_job_status_matrix_accepts_only_lifecycle_edges(self):
         self.state.set_job_status(JOB_ID, "active")
         self.plan()
+        self.add_verification("attempt-1")
         self.add_promotion()
         statuses = ("queued", "active", "promoted", "failed", "cancelled",
                     "blocked(auth)", "quarantined(security_claim)")
@@ -315,6 +316,7 @@ class StateTests(unittest.TestCase):
     def test_committed_promotion_cannot_promote_before_promote_stage(self):
         self.state.set_job_status(JOB_ID, "active")
         self.plan()
+        self.add_verification("attempt-1")
         self.add_promotion()
         for stage in ("build", "verify", "review", "fix"):
             with self.subTest(stage=stage):
