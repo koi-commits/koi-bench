@@ -5,7 +5,7 @@ set -u
 cd "$(dirname "$0")"
 export KB_ALLOW_ROOT_FOR_TESTS=1
 rc=0
-for t in test_evaltool.py test_probe_eval.py test_relay_logic.py test_tool_evidence.py test_o01_manifest.py test_benchmark_contract.py test_o03_infra.py test_o03_fakes.py test_o07_scenarios.py test_i01_gates.py; do
+for t in test_evaltool.py test_probe_eval.py test_relay_logic.py test_tool_evidence.py test_o01_manifest.py test_o02_state.py test_benchmark_contract.py test_o03_infra.py test_o03_fakes.py test_o07_scenarios.py test_i01_gates.py; do
   python3 "$t" > /tmp/kb-$t.log 2>&1 && { echo "PASS $t ($(grep -c '^PASS' /tmp/kb-$t.log) checks)"; grep '^SUMMARY' /tmp/kb-$t.log || true; } || { echo "FAIL $t"; cat /tmp/kb-$t.log; rc=1; }
 done
 check() { out=$(./run_scn.sh "$1" ${2:-}); echo "$out" | grep -q "\"verdict\": \"$3\"" && echo "PASS scenario $1 ${2:-} -> $3" || { echo "FAIL scenario $1 ${2:-}: $out"; rc=1; }; }
