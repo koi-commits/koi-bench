@@ -109,6 +109,8 @@ def field_errors(value, fields, rule, label):
 def parse_timestamp(value, field):
     if not isinstance(value, str) or not DEADLINE.fullmatch(value):
         raise ManifestError(f"{field}: expected RFC 3339 with timezone and whole seconds")
+    if value.endswith("-00:00"):
+        raise ManifestError(f"{field}: unknown local offset -00:00")
     try:
         return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
     except (ValueError, OverflowError):
@@ -498,6 +500,14 @@ class State:
         launch(attempt_id)
         self.advance_attempt(attempt_id, "running")
 
+    @staticmethod
+    def _attempt_state(db, attempt_id):
+        row = db.execute("SELECT job_id, status, failure_category FROM attempts WHERE attempt_id = ?",
+                         (attempt_id,)).fetchone()
+        if row is None:
+            raise StateError("unknown attempt")
+        return row
+
     def advance_attempt(self, attempt_id, status, *, failure_category=None, claim_status=None):
         if not isinstance(attempt_id, str):
             raise StateError("invalid attempt_id")
@@ -507,10 +517,7 @@ class State:
                                          or status != "collected"):
             raise StateError("invalid claim_status")
         with self.connection("BEGIN IMMEDIATE") as db:
-            row = db.execute("SELECT job_id, status, failure_category FROM attempts WHERE attempt_id = ?",
-                             (attempt_id,)).fetchone()
-            if row is None:
-                raise StateError("unknown attempt")
+            row = self._attempt_state(db, attempt_id)
             previous = row["status"]
             if not isinstance(status, str) or status not in ATTEMPT_TRANSITIONS[previous]:
                 raise StateError(f"illegal attempt transition {previous} -> {status}")
@@ -523,6 +530,23 @@ class State:
             )
             self.append_event(db, row["job_id"], "attempt_status_changed", attempt_id=attempt_id,
                               previous=previous, status=status, failure_category=failure_category)
+
+    def record_attempt_failure(self, attempt_id, failure_category):
+        """Record a late failure once without changing the attempt state."""
+        if not isinstance(attempt_id, str):
+            raise StateError("invalid attempt_id")
+        if failure_category not in FAILURE_CATEGORIES:
+            raise StateError("invalid failure_category")
+        with self.connection("BEGIN IMMEDIATE") as db:
+            row = self._attempt_state(db, attempt_id)
+            if row["status"] not in ("exited", "collected"):
+                raise StateError("attempt must be exited or collected")
+            if row["failure_category"] is not None:
+                raise StateError("attempt already has a failure category")
+            db.execute("UPDATE attempts SET failure_category = ? WHERE attempt_id = ?",
+                       (failure_category, attempt_id))
+            self.append_event(db, row["job_id"], "attempt_failure_recorded", attempt_id=attempt_id,
+                              failure_category=failure_category)
 
     def record_halt_status(self, confirmed):
         """Record a trusted HALT observation for status, without initiating HALT."""

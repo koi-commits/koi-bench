@@ -18,6 +18,7 @@ from test_o01_manifest import PassResult, ROOT, kb, manifest
 JOB_ID = manifest()["job_id"]
 DIGEST = "sha256:" + "1" * 64
 TIMING_KEYS = ("KB_EVAL_TIMEOUT_S", "KB_HALT_CONFIRM_TIMEOUT_S", "KB_NOW")
+INACTIVE_JOBS = ("queued", "blocked(auth)", "quarantined(security_claim)", "promoted", "failed", "cancelled")
 
 
 def cli(entry, root, *args, **overrides):
@@ -50,6 +51,12 @@ class StateTests(unittest.TestCase):
     def add_promotion(self, attempt_id="attempt-1"):
         with self.state.connection() as db:
             db.execute("INSERT INTO promotions VALUES (?, 'final#0', ?, ?)", (JOB_ID, DIGEST, attempt_id))
+
+    def add_verification(self, attempt_id):
+        with self.state.connection() as db:
+            db.execute("INSERT INTO verifications VALUES "
+                       "('0.1','verify-1',?,?,?,'1',?,'driver',?,'pass',2,2,1,'evidence-1')",
+                       (JOB_ID, attempt_id, manifest()["evaluator_id"], DIGEST, DIGEST))
 
     def test_status_shape_and_idempotent_init(self):
         expected = {
@@ -273,6 +280,50 @@ class StateTests(unittest.TestCase):
         self.state.set_job_status(JOB_ID, "quarantined(integrity)")
         self.assertEqual(self.job()["status"], "quarantined(integrity)")
 
+    def test_recovery_cannot_quarantine_queued_or_already_quarantined(self):
+        self.state.set_job_status(JOB_ID, "active")
+        self.plan()
+        self.add_promotion()
+        # Seed an existing promotion to exercise the recovery guard in isolation.
+        for previous in ("queued", "quarantined(security_claim)", "quarantined(integrity)"):
+            for current in ("quarantined(integrity)", "quarantined(logic_error)"):
+                with self.subTest(previous=previous, current=current):
+                    with self.state.connection() as db:
+                        db.execute("UPDATE jobs SET status = ?", (previous,))
+                    with self.assertRaisesRegex(kb.StateError, "illegal job transition"):
+                        self.state.set_job_status(JOB_ID, current)
+                    self.assertEqual(self.job()["status"], previous)
+
+    def test_only_active_jobs_can_advance_stage(self):
+        for status in INACTIVE_JOBS:
+            with self.subTest(status=status):
+                with self.state.connection() as db:
+                    db.execute("UPDATE jobs SET status = ?, stage = 'build'", (status,))
+                with self.assertRaisesRegex(kb.StateError, "illegal stage transition"):
+                    self.state.advance_stage(JOB_ID, "verify")
+                self.assertEqual(self.job()["stage"], "build")
+
+    def test_only_active_jobs_can_plan_attempt(self):
+        for index, status in enumerate(INACTIVE_JOBS, start=1):
+            with self.subTest(status=status):
+                with self.state.connection() as db:
+                    db.execute("UPDATE jobs SET status = ?", (status,))
+                with self.assertRaisesRegex(kb.StateError, "not in an active attempt stage"):
+                    self.plan(f"attempt-{index}")
+                self.assertEqual(self.job()["attempts"], [])
+
+    def test_committed_promotion_cannot_promote_before_promote_stage(self):
+        self.state.set_job_status(JOB_ID, "active")
+        self.plan()
+        self.add_promotion()
+        for stage in ("build", "verify", "review", "fix"):
+            with self.subTest(stage=stage):
+                with self.state.connection() as db:
+                    db.execute("UPDATE jobs SET status = 'active', stage = ?", (stage,))
+                with self.assertRaisesRegex(kb.StateError, "promotion requires"):
+                    self.state.set_job_status(JOB_ID, "promoted")
+                self.assertEqual(self.job()["status"], "active")
+
     def test_recipe_stage_matrices_and_review_rounds(self):
         stages = ("build", "verify", "review", "fix", "promote")
         for recipe, edges in (
@@ -317,10 +368,7 @@ class StateTests(unittest.TestCase):
         self.state.advance_stage(JOB_ID, "promote")
         with self.assertRaisesRegex(kb.StateError, "promotion requires"):
             self.state.set_job_status(JOB_ID, "promoted")
-        with self.state.connection() as db:
-            db.execute("INSERT INTO verifications VALUES "
-                       "('0.1','verify-1',?,'z-builder',?,'1',?,'driver',?,'pass',2,2,1,'evidence-1')",
-                       (JOB_ID, manifest()["evaluator_id"], DIGEST, DIGEST))
+        self.add_verification("z-builder")
         self.add_promotion(attempt_id="z-builder")
         self.state.set_job_status(JOB_ID, "promoted")
         job = self.job()
@@ -341,10 +389,73 @@ class StateTests(unittest.TestCase):
         with self.assertRaises(sqlite3.IntegrityError), self.state.connection() as db:
             db.execute("INSERT INTO promotions VALUES ('other-job','final#0',?,'z-builder')", (DIGEST,))
 
+    def test_verifications_are_append_only_on_independent_connection(self):
+        self.state.set_job_status(JOB_ID, "active")
+        self.start(Mock(), Mock())
+        self.state.advance_attempt("attempt-1", "exited")
+        self.state.advance_attempt("attempt-1", "collected")
+        self.add_verification("attempt-1")
+        with closing(sqlite3.connect(self.state.database)) as db:
+            original = db.execute("SELECT rowid, * FROM verifications").fetchall()
+            operations = (
+                "UPDATE verifications SET evidence_ref = 'rewrite'",
+                "DELETE FROM verifications",
+                "INSERT OR REPLACE INTO verifications SELECT * FROM verifications",
+                "INSERT OR REPLACE INTO verifications(rowid, schema_version, verification_id, job_id, "
+                "attempt_id, evaluator_id, evaluator_version, evaluator_hash, sandbox_profile_id, artifact_hash, "
+                "status, checks_total, checks_passed, duration_ms, evidence_ref) "
+                "SELECT rowid, schema_version, 'new-key', job_id, attempt_id, evaluator_id, evaluator_version, "
+                "evaluator_hash, sandbox_profile_id, artifact_hash, status, checks_total, checks_passed, "
+                "duration_ms, evidence_ref FROM verifications",
+            )
+            for sql in operations:
+                with self.subTest(sql=sql), self.assertRaisesRegex(sqlite3.IntegrityError, "append-only"):
+                    db.execute(sql)
+            self.assertEqual(db.execute("SELECT rowid, * FROM verifications").fetchall(), original)
+
+    def test_record_failure_once_after_exit_or_collection(self):
+        self.state.set_job_status(JOB_ID, "active")
+        for status, category in (("exited", "task_failure"), ("collected", "unclassified")):
+            with self.subTest(status=status):
+                self.start(Mock(), Mock(), attempt_id=status)
+                self.state.advance_attempt(status, "exited")
+                if status == "collected":
+                    self.state.advance_attempt(status, "collected")
+                self.state.record_attempt_failure(status, category)
+                for duplicate in (category, "timeout"):
+                    with self.assertRaisesRegex(kb.StateError, "already has a failure category"):
+                        self.state.record_attempt_failure(status, duplicate)
+                with self.state.connection() as db:
+                    events = db.execute("SELECT job_id, detail FROM events WHERE kind = 'attempt_failure_recorded'")
+                    matched = [(event["job_id"], json.loads(event["detail"])) for event in events]
+                    self.assertEqual(matched.count((JOB_ID, {"attempt_id": status, "failure_category": category})), 1)
+                    self.assertEqual(len(matched), 1 if status == "exited" else 2)
+                self.assertEqual(self.job()["attempts"][-1]["status"], status)
+                self.assertEqual(self.job()["attempts"][-1]["failure_category"], category)
+
+    def test_record_failure_rejects_invalid_category_and_unfinished_attempt(self):
+        self.state.set_job_status(JOB_ID, "active")
+        self.plan()
+        for status in ("planned", "running"):
+            with self.subTest(status=status), self.assertRaisesRegex(kb.StateError, "must be exited or collected"):
+                self.state.record_attempt_failure("attempt-1", "task_failure")
+            if status == "planned":
+                self.state.advance_attempt("attempt-1", "running")
+        self.state.advance_attempt("attempt-1", "exited")
+        for category in ("", "unknown", "Task_Failure", None, [], {}, True):
+            with self.subTest(category=category), self.assertRaisesRegex(kb.StateError, "invalid failure_category"):
+                self.state.record_attempt_failure("attempt-1", category)
+        self.assertIsNone(self.job()["attempts"][0]["failure_category"])
+        with self.state.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM events WHERE kind = 'attempt_failure_recorded'")
+                             .fetchone()[0], 0)
+
     def test_failure_and_events_are_preserved_after_retry(self):
         self.state.set_job_status(JOB_ID, "active")
         self.start(Mock(), Mock())
         self.state.advance_attempt("attempt-1", "exited", failure_category="task_failure")
+        with self.assertRaisesRegex(kb.StateError, "already has a failure category"):
+            self.state.record_attempt_failure("attempt-1", "unclassified")
         with self.assertRaisesRegex(kb.StateError, "already has a failure category"):
             self.state.advance_attempt("attempt-1", "collected", failure_category="unclassified")
         self.start(Mock(), Mock(), attempt_id="attempt-2")
@@ -387,6 +498,16 @@ class InputAndDeliveryTests(unittest.TestCase):
                                  ["M09: deadline_at must be null or a valid RFC 3339 timestamp"])
                 with self.assertRaises(kb.ManifestError):
                     kb.read_environment({"KB_NOW": value})
+
+    def test_unknown_local_offset_is_rejected(self):
+        unknown = "2026-12-10T09:00:00-00:00"
+        self.assertEqual(kb.validate_manifest(dict(manifest(), deadline_at=unknown)),
+                         ["M09: deadline_at must be null or a valid RFC 3339 timestamp"])
+        with self.assertRaisesRegex(kb.ManifestError, "KB_NOW:"):
+            kb.read_environment({"KB_NOW": unknown})
+        utc = "2026-12-10T09:00:00+00:00"
+        self.assertEqual(kb.validate_manifest(dict(manifest(), deadline_at=utc)), [])
+        self.assertEqual(kb.read_environment({"KB_NOW": utc})["KB_NOW"].isoformat(), utc)
 
     def test_timeout_environment_is_canonical_and_bounded(self):
         self.assertEqual(kb.read_environment({}),
