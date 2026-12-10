@@ -29,7 +29,7 @@ $Required = @('kb-provision.sh', 'kb-supervisor', 'kb-relay', 'kb-probe', 'lib\k
 function Step([string]$m) { Write-Host "`n=== $m" -ForegroundColor Cyan }
 function Fail([string]$m) { Write-Host "`nSTOPPED: $m" -ForegroundColor Red; exit 1 }
 function InvokeWsl([string[]]$a) {
-    # Every wsl.exe call goes through here (InKbLog sets 'Continue' itself). wsl.exe writes warnings, such as the
+    # Every wsl.exe call goes through here. wsl.exe writes warnings, such as the
     # localhost proxy notice, to stderr, and Windows PowerShell 5.1 under 'Stop' throws on redirected native stderr.
     # 'Continue' is local to this function; callers judge the result by $LASTEXITCODE. It is set to -1 first because
     # under 'Continue' a wsl.exe that cannot start would leave the previous (possibly 0) value behind.
@@ -52,10 +52,14 @@ function InKbRc([string]$cmd) {
 }
 function InKbLog([string]$cmd, [string]$logFile) {
     # Same as InKb, but also keeps a copy of the output in a log file. Returns nothing.
-    # Local 'Continue': in Windows PowerShell 5.1, redirected native stderr would otherwise abort under 'Stop'.
-    $ErrorActionPreference = 'Continue'
-    & wsl.exe -d $Distro -u root -- bash -c $cmd 2>&1 | Tee-Object -FilePath $logFile | Out-Host
+    InvokeWsl @('-d', $Distro, '-u', 'root', '--', 'bash', '-c', $cmd) 2>&1 | Tee-Object -FilePath $logFile | Out-Host
     if ($LASTEXITCODE -ne 0) { Fail "command failed (exit $LASTEXITCODE): $cmd" }
+}
+function RequireNewDistro {
+    # A failed listing says nothing about whether the distro exists, whatever it printed: stop, do not install.
+    $existing = @(InvokeWsl @('-l', '-q') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($LASTEXITCODE -ne 0) { Fail "wsl -l -q failed (exit $LASTEXITCODE): cannot tell whether a distro named $Distro exists" }
+    if ($existing -contains $Distro) { Fail "a distro named $Distro already exists; G0 will not touch it" }
 }
 function PutFile([string]$path, [string]$text) {
     # base64 keeps quotes and non-ASCII text intact across the PowerShell -> wsl.exe boundary
@@ -85,9 +89,10 @@ function ExportG0Status {
     $raw = (InvokeWsl @('-d', $Distro, '-u', 'root', '--', 'cat', '/var/lib/kb/reports/g0-status.json')) -join "`n"
     if ($LASTEXITCODE -ne 0 -or -not $raw) {
         Write-Host "EXPORT FAILED: g0-status.json was not copied to $Reports (exit $LASTEXITCODE)" -ForegroundColor Red
-        return
+        return $false
     }
     [IO.File]::WriteAllText($out, $raw, (New-Object Text.UTF8Encoding $false))
+    return $true
 }
 function G0Status {
     $raw = (InvokeWsl @('-d', $Distro, '-u', 'root', '--', 'cat', '/var/lib/kb/reports/g0-status.json')) -join "`n"
@@ -95,12 +100,37 @@ function G0Status {
     return ($raw | ConvertFrom-Json)
 }
 function Export {
+    # Returns $true only if both required reports (g0-status.json, g0-summary.txt) were copied. The G1 and pilot
+    # reports are optional: they do not exist before those runs. A file is written only after the command exited 0.
     New-Item -ItemType Directory -Force -Path $Reports | Out-Null
+    $ok = ExportG0Status
     foreach ($f in @('g0-summary.txt', 'g1-report.json', 'pilot-report.json')) {
+        $out = Join-Path $Reports $f
+        $required = $f -eq 'g0-summary.txt'
+        if ($required -and (Test-Path $out)) { Remove-Item $out -Force }
         $txt = (InvokeWsl @('-d', $Distro, '-u', 'root', '--', 'bash', '-c', "cat /var/lib/kb/export/$f 2>/dev/null")) -join "`n"
-        if ($txt) { $txt | Out-File (Join-Path $Reports $f) -Encoding utf8 }
+        if ($LASTEXITCODE -eq 0 -and $txt) { $txt | Out-File $out -Encoding utf8; continue }
+        if ($required) {
+            Write-Host "EXPORT FAILED: $f was not copied to $Reports (exit $LASTEXITCODE)" -ForegroundColor Red
+            $ok = $false
+        } else {
+            Write-Host "Optional $f not exported (exit $LASTEXITCODE); a copy already in $Reports is from an earlier export."
+        }
     }
-    Write-Host "Reports copied to $Reports"
+    if ($ok) { Write-Host "Reports copied to $Reports" }
+    return $ok
+}
+function ExportThenCode([int]$rc) {
+    # Exit code of a stage that ends with an export: a missing required report turns success into failure.
+    if (-not (Export) -and $rc -eq 0) { return 1 }
+    return $rc
+}
+function G0aFailure([int]$idleRc, [int]$summaryRc, $st, [bool]$exported) {
+    # Why G0a did not pass, or $null. Each step is judged by its exit code, not only by the status file.
+    if ($idleRc -ne 0) { return "kb-probe idle-check failed (exit $idleRc); see reports\g0-summary.txt" }
+    if ($summaryRc -ne 0 -or -not $st -or $st.status -ne 'G0A_PASS') { return 'G0a did not pass; see reports\g0-summary.txt' }
+    if (-not $exported) { return 'G0a passed inside kb-lab but a required report was not exported; run -Stage Export' }
+    return $null
 }
 function SaveAuth($auth) {
     $json = $auth | ConvertTo-Json -Depth 6
@@ -132,8 +162,7 @@ if ($Stage -eq 'G0a') {
     $ver = InvokeWsl @('--version')
     if ($LASTEXITCODE -ne 0) { Fail 'wsl --version failed: the Store version of WSL is required (fallback F1)' }
     $ver | Out-File (Join-Path $Reports 'wsl-version.txt') -Encoding utf8
-    $existing = @(InvokeWsl @('-l', '-q') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-    if ($existing -contains $Distro) { Fail "a distro named $Distro already exists; G0 will not touch it" }
+    RequireNewDistro
 
     Step 'Authorization tier 1: environment preparation'
     Confirm 'YES-G0A' @(
@@ -188,17 +217,16 @@ if ($Stage -eq 'G0a') {
 
     Step 'Offline probes (no model calls)'
     $rc = InKbRc '/usr/local/sbin/kb-probe offline'
-    if (-not ($rc -is [int]) -or $rc -ne 0) { $null = InKbRc '/usr/local/sbin/kb-probe summary'; Export; ExportG0Status; Fail 'offline probes did not all pass; G0b will not run. Send reports\g0-summary.txt back.' }
+    if (-not ($rc -is [int]) -or $rc -ne 0) { $null = InKbRc '/usr/local/sbin/kb-probe summary'; $null = Export; Fail 'offline probes did not all pass; G0b will not run. Send reports\g0-summary.txt back.' }
 
     Step 'Idle-lifetime probe (about 2 minutes)'
     InKb '/usr/local/sbin/kb-probe idle-start'
     Start-Sleep -Seconds 100
-    $null = InKbRc '/usr/local/sbin/kb-probe idle-check'
-    $null = InKbRc '/usr/local/sbin/kb-probe summary'
-    Export
-    ExportG0Status
-    $st = G0Status
-    if (-not $st -or $st.status -ne 'G0A_PASS') { Fail 'G0a did not pass; see reports\g0-summary.txt' }
+    $idleRc = InKbRc '/usr/local/sbin/kb-probe idle-check'
+    $summaryRc = InKbRc '/usr/local/sbin/kb-probe summary'
+    $exported = Export
+    $why = G0aFailure $idleRc $summaryRc (G0Status) $exported
+    if ($why) { Fail $why }
     Write-Host "`nG0a PASSED. Send reports\g0-summary.txt back to the chat before running -Stage G0b." -ForegroundColor Green
     exit 0
 }
@@ -223,7 +251,7 @@ if ($Stage -eq 'G0b') {
     Read-Host 'Press Enter here after both logins are done and the window is closed'
     $rc = InKbRc '/usr/local/sbin/kb-probe online'
     if (-not ($rc -is [int])) { Fail 'internal error: exit code is not a single integer' }
-    Export
+    $rc = ExportThenCode $rc
     $st = G0Status
     Write-Host "`nG0 status: $($st.status)   disabled providers: $($st.disabled_providers -join ', ')"
     Write-Host 'Send reports\g0-summary.txt back to the chat. Nothing is authorized for project work yet.'
@@ -277,11 +305,10 @@ if ($Stage -in @('RunG1', 'RunG2', 'RunPilot')) {
     Write-Host 'Keep this window open while it runs (it keeps kb-lab alive). Close it or press Ctrl+C to leave; runs resume where they stopped.'
     InvokeWsl @('-d', $Distro, '-u', 'root', '--', '/usr/local/sbin/kb-relay', $mode) | Out-Host
     $rc = [int]$LASTEXITCODE
-    Export
-    exit $rc
+    exit (ExportThenCode $rc)
 }
 
-if ($Stage -eq 'Export') { Export; exit 0 }
+if ($Stage -eq 'Export') { exit (ExportThenCode 0) }
 
 function HaltVerdict([int]$rc, [string[]]$lines) {
     # True only if wsl.exe exited 0 AND the last non-empty output line (trailing CR removed) is exactly the

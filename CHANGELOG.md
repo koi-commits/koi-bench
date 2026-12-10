@@ -7,8 +7,9 @@
 | `main()` 的 umask 077 使 `mkdir(d, 0o711)` 建出 0700，agent 与 kb-sbx 进不了工作目录，prepare 和 sbx-run 解包失败 | 创建后经不跟随符号链接的句柄 `fchmod`；`kb-evaltool extract` 的 0755/0644 同样处理，遇到符号链接或类型不符即解包失败 | g0/kb-supervisor, g0/lib/kb_evaltool.py |
 | 解包与 `systemd-run` 的失败原因丢失 | stderr 转义、截断到 4096 字节后写入 `prepare_failed`、`extract_failed`、`launch_failed` | g0/kb-supervisor |
 | apt 的 Node 18 低于 claude-code 声明的 `>=22` | 改装固定版本 Node 22.24.0 官方 tarball，校验 SHA-256；位于 `/opt/kb/node` | g0/kb-provision.sh |
-| 宿主脚本根目录写死；`g0-status.json` 未导出 | 根目录取脚本所在目录的上一级并检查字符；G0a 结束时导出 `g0-status.json`，确认 `YES-G0A` 后删除上一轮的旧报告，导出失败明确提示 | g0/g0-host.ps1 |
-| `wsl.exe` 在 stderr 打印代理警告，且该 stderr 在 PowerShell 内被重定向时（如 `2>$null`），Windows PowerShell 5.1 在 `Stop` 下抛出异常 | 除 `InKbLog` 外的调用统一经过 `InvokeWsl`（局部 `Continue`，以 `$LASTEXITCODE` 判定） | g0/g0-host.ps1 |
+| 宿主脚本根目录写死；`g0-status.json` 未导出 | 根目录取脚本所在目录的上一级并检查字符；`Export` 导出 `g0-status.json`，确认 `YES-G0A` 后删除上一轮的旧报告 | g0/g0-host.ps1 |
+| 部分原生命令的退出码未参与判定：发行版枚举失败仍可能继续安装；报告读取失败仍写文件、仍以 0 退出；`idle-check`、`summary` 的退出码被丢弃 | 枚举失败即停；报告只在命令退出 0 后写入，两份 G0 报告为必需，导出失败时明确提示并以非零退出，G1 / Pilot 报告可选；G0a 同时要求这两步退出 0 | g0/g0-host.ps1 |
+| `wsl.exe` 在 stderr 打印代理警告，且该 stderr 在 PowerShell 内被重定向时（如 `2>$null`），Windows PowerShell 5.1 在 `Stop` 下抛出异常 | 全部调用经过 `InvokeWsl`（局部 `Continue`，调用前把 `$LASTEXITCODE` 置 -1，以它判定） | g0/g0-host.ps1 |
 
 # koi-bench v0.1.0-rc5 CHANGELOG（rc4 → rc5，只修缺陷，不改架构）
 
