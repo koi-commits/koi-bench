@@ -86,9 +86,14 @@ def fsync_write(path, data):
 
 
 def make_dir(path, mode):
-    """mkdir, then set the exact mode: main() runs under umask 077, which would turn 0711 into 0700 (S06)."""
+    """mkdir, then set the exact mode: main() runs under umask 077, which would turn 0711 into 0700 (S06).
+    The mode is set through a handle that does not follow symlinks."""
     os.mkdir(path, mode)
-    os.chmod(path, mode)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
 
 
 def stderr_record(data):

@@ -11,7 +11,7 @@ Write-Host 'PASS parse g0-host.ps1'
 
 $Distro = 'kb-lab'
 $funcs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
-foreach ($f in $funcs) { if ($f.Name -in @('InKbRc', 'Fail', 'HaltVerdict', 'RootAllowed')) { Invoke-Expression $f.Extent.Text } }
+foreach ($f in $funcs) { if ($f.Name -in @('InKbRc', 'Fail', 'HaltVerdict', 'RootAllowed', 'InvokeWsl', 'Wsl', 'InKb', 'InKbLog', 'G0Status', 'ExportG0Status', 'Export', 'ClearG0Reports')) { Invoke-Expression $f.Extent.Text } }
 
 $script:MockCode = 0
 function wsl.exe { 'line one'; 'line two'; 'PASS something'; '{"json":1}'; $global:LASTEXITCODE = $script:MockCode }
@@ -67,5 +67,106 @@ foreach ($c in @(@('D:\koi-bench', $true), @('D:\', $true), @('D:\Claude\koi-ben
     Write-Host ("{0} RootAllowed {1} -> {2}" -f ($(if ($ok) {'PASS'} else {'FAIL'})), $c[0], $got)
     if (-not $ok) { $fails++ }
 }
+
+# S06: a wsl.exe warning on stderr must not become an error, and the exit code decides. The mock writes that warning
+# with a real native command, so Windows PowerShell treats it like wsl.exe's own. Every call runs under 2>$null, which
+# throws under 'Stop' unless the call sets 'Continue' locally.
+$script:MockOut = '{"status":"G0A_PASS"}'
+function wsl.exe {
+    & cmd.exe /d /c 'echo wsl: localhost proxy warning 1>&2'
+    $script:MockOut
+    $global:LASTEXITCODE = $script:MockCode
+}
+function Check([string]$name, [scriptblock]$test) {
+    try { $ok = [bool](& $test) } catch { $ok = $false; $name = "$name (threw: $($_.Exception.Message))" }
+    Write-Host ("{0} {1}" -f ($(if ($ok) {'PASS'} else {'FAIL'})), $name)
+    if (-not $ok) { $script:fails++ }
+}
+$Reports = Join-Path ([IO.Path]::GetTempPath()) "kb-host-test-$PID"
+New-Item -ItemType Directory -Force -Path $Reports | Out-Null
+$status = Join-Path $Reports 'g0-status.json'
+
+$script:MockCode = 0
+Check 'Wsl via InKb: exit 0 with a warning -> no error' { InKb 'x' 2>$null; $true }
+Check 'InKbRc: warning -> returns exit code 0' { (InKbRc 'x' 2>$null) -eq 0 }
+Check 'InKbLog: warning is logged, no error' {
+    $log = Join-Path $Reports 'log.txt'
+    InKbLog 'x' $log 2>$null
+    (Get-Content $log -Raw) -match 'proxy warning'
+}
+Check 'G0Status: exit 0 with a warning -> parsed status' { (G0Status 2>$null).status -eq 'G0A_PASS' }
+Check 'Export: warning -> the three reports are written' {
+    Export 2>$null
+    @('g0-summary.txt', 'g1-report.json', 'pilot-report.json' | Where-Object { Test-Path (Join-Path $Reports $_) }).Count -eq 3
+}
+Check 'ExportG0Status: exit 0 -> file written without BOM' {
+    ExportG0Status 2>$null
+    [IO.File]::ReadAllBytes($status)[0] -eq [byte][char]'{'
+}
+$script:MockCode = 3
+Check 'InKbRc: warning -> returns exit code 3' { (InKbRc 'x' 2>$null) -eq 3 }
+Check 'G0Status: exit code 3 -> null even with JSON output' { $null -eq (G0Status 2>$null) }
+Check 'ExportG0Status: exit code 3 -> old file removed and failure reported' {
+    'stale' | Out-File $status
+    $said = ExportG0Status 2>$null 6>&1 | Out-String
+    (-not (Test-Path $status)) -and ($said -match 'EXPORT FAILED')
+}
+$script:MockCode = 0
+$script:MockOut = ''
+Check 'ExportG0Status: no output -> old file removed and failure reported' {
+    'stale' | Out-File $status
+    $said = ExportG0Status 2>$null 6>&1 | Out-String
+    (-not (Test-Path $status)) -and ($said -match 'EXPORT FAILED')
+}
+
+Check 'ClearG0Reports: old G0 reports removed, other files kept, no error when absent' {
+    $summary = Join-Path $Reports 'g0-summary.txt'
+    $keep = Join-Path $Reports 'authorization.json'
+    'old' | Out-File $status; 'old' | Out-File $summary; 'x' | Out-File $keep
+    ClearG0Reports
+    ClearG0Reports
+    (-not (Test-Path $status)) -and (-not (Test-Path $summary)) -and (Test-Path $keep)
+}
+
+# Calls a stage makes itself: run each of those statements against the mock.
+$script:MockOut = '{"status":"G0A_PASS"}'
+$script:MockCode = 3
+$VmDir = 'D:\x\wsl\kb-lab'
+$mode = 'g1'
+function Get-FunctionName($node) {
+    while ($node -and $node -isnot [System.Management.Automation.Language.FunctionDefinitionAst]) { $node = $node.Parent }
+    if ($node) { $node.Name } else { '' }
+}
+$commands = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)
+$stageCalls = @($commands | Where-Object { $_.GetCommandName() -eq 'InvokeWsl' -and -not (Get-FunctionName $_) })
+foreach ($c in $stageCalls) {
+    $s = $c
+    while ($s.Parent -isnot [System.Management.Automation.Language.StatementBlockAst]) { $s = $s.Parent }
+    Check "stage call at line $($c.Extent.StartLineNumber): warning -> no error, exit code kept" {
+        $global:LASTEXITCODE = 0
+        $null = Invoke-Expression $s.Extent.Text 2>$null
+        $LASTEXITCODE -eq 3
+    }
+}
+Check '8 stage calls found' { $stageCalls.Count -eq 8 }
+Check 'G0a clears old reports once, between YES-G0A and the distro install' {
+    function Offset([string]$like) {
+        @($commands | Where-Object { -not (Get-FunctionName $_) -and $_.Extent.Text -like $like } | ForEach-Object { $_.Extent.StartOffset })
+    }
+    $clear = Offset 'ClearG0Reports'
+    $clear.Count -eq 1 -and (Offset "Confirm 'YES-G0A'*")[0] -lt $clear[0] -and $clear[0] -lt (Offset "InvokeWsl @('--install'*")[0]
+}
+Check 'wsl.exe is invoked directly only by InvokeWsl and InKbLog' {
+    $direct = $commands | Where-Object { $_.GetCommandName() -eq 'wsl.exe' } | ForEach-Object { Get-FunctionName $_ }
+    (@($direct) -join ',') -eq 'InvokeWsl,InKbLog'
+}
+Check "ErrorActionPreference is still 'Stop' after the calls" { $ErrorActionPreference -eq 'Stop' }
+Check 'InvokeWsl: a call that sets no exit code does not keep an earlier 0' {
+    function wsl.exe { }
+    $global:LASTEXITCODE = 0
+    InvokeWsl @('x')
+    $LASTEXITCODE -ne 0
+}
+Remove-Item -Recurse -Force $Reports
 
 exit $fails

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""S06 fix: directory and file modes must survive umask 077; failure stderr is kept, escaped and bounded.
+"""S06 fix: directory and file modes must survive umask 077 without following symlinks; failure stderr is kept,
+escaped and bounded.
 
 No root needed: privileged calls are replaced. Linux only (POSIX modes).
 """
@@ -18,6 +19,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 sys.dont_write_bytecode = True
+# Opening a symlink with O_DIRECTORY | O_NOFOLLOW fails with ENOTDIR or ELOOP.
+LINK = ("NotADirectoryError", "OSError")
 G0 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "g0")
 
 
@@ -35,7 +38,8 @@ fails = 0
 
 def check(name, cond, detail=""):
     global fails
-    print(("PASS " if cond else "FAIL ") + name + ("" if cond else "  %s" % (detail,)))
+    # __stdout__: some checks run while stdout is redirected, and the CI log must list every one of them.
+    print(("PASS " if cond else "FAIL ") + name + ("" if cond else "  %s" % (detail,)), file=sys.__stdout__)
     fails += not cond
 
 
@@ -82,6 +86,45 @@ def refused(fn, *args):
     return None
 
 
+def extract(dest, entries):
+    """cmd_extract on a tar of (name, mode) files and (name, None) dirs: its exit code or the exception name."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for name, bits in entries:
+            ti = tarfile.TarInfo(name)
+            if bits is None:
+                ti.type = tarfile.DIRTYPE
+                tf.addfile(ti)
+            else:
+                ti.size, ti.mode = 1, bits
+                tf.addfile(ti, io.BytesIO(b"1"))
+    buf.seek(0)
+    with mock.patch.object(E.sys, "stdin", SimpleNamespace(buffer=buf)), contextlib.redirect_stdout(io.StringIO()):
+        try:
+            return E.cmd_extract(SimpleNamespace(dest=dest))
+        except OSError as e:
+            return type(e).__name__
+
+
+@contextlib.contextmanager
+def tree():
+    """An extraction root next to an outside dir (0700) and an outside file (0600)."""
+    base = os.path.realpath(tempfile.mkdtemp())
+    t = SimpleNamespace(dest=base + "/dest", outdir=base + "/outdir", outfile=base + "/outfile")
+    os.mkdir(t.dest)
+    os.mkdir(t.outdir)
+    with open(t.outfile, "wb") as f:
+        f.write(b"keep")
+    os.chmod(t.outdir, 0o700)
+    os.chmod(t.outfile, 0o600)
+    yield t
+    shutil.rmtree(base)
+
+
+def outside_untouched(t):
+    return (mode(t.outdir), os.listdir(t.outdir), mode(t.outfile), read(t.outfile)) == (0o700, [], 0o600, b"keep")
+
+
 NOISY = b"\x1b[31m\xff\n" + b"x" * 10000 + b"TAIL\n"
 
 
@@ -98,6 +141,15 @@ S.make_dir(tmp + "/d711", 0o711)
 S.make_dir(tmp + "/d700", 0o700)
 check("make_dir gives exactly the requested mode", modes(tmp, "d711", "d700") == ["0o711", "0o700"],
       modes(tmp, "d711", "d700"))
+os.mkdir(tmp + "/outside")
+with mock.patch.object(S.os, "mkdir", lambda path, bits: os.symlink(tmp + "/outside", path)):
+    try:
+        S.make_dir(tmp + "/swapped", 0o711)
+        got = "accepted"
+    except OSError as e:
+        got = type(e).__name__
+check("make_dir: a symlink in place of the new dir is refused and its target keeps its mode",
+      got in LINK and mode(tmp + "/outside") == 0o700, (got, oct(mode(tmp + "/outside"))))
 shutil.rmtree(tmp)
 
 check("stderr record escapes control and non-ASCII bytes", S.stderr_record(b"\x1b\n\xff") == b"\\x1b\\n\\xff",
@@ -134,24 +186,45 @@ with supervisor(lambda *a, **k: done(1, NOISY)) as t:
     check("launch: failed systemd-run keeps a bounded, escaped record",
           code == 6 and bounded_and_escaped(read(t + "/a1/meta/launch_failed")), code)
 
-buf = io.BytesIO()
-with tarfile.open(fileobj=buf, mode="w") as tf:
-    for name, bits in (("a/b/x.sh", 0o755), ("a/y.txt", 0o644)):
-        ti = tarfile.TarInfo(name)
-        ti.size, ti.mode = 1, bits
-        tf.addfile(ti, io.BytesIO(b"1"))
-    ti = tarfile.TarInfo("e")
-    ti.type = tarfile.DIRTYPE
-    tf.addfile(ti)
-tmp = tempfile.mkdtemp()
-os.mkdir(tmp + "/e")
-buf.seek(0)
-with mock.patch.object(E.sys, "stdin", SimpleNamespace(buffer=buf)), contextlib.redirect_stdout(io.StringIO()):
-    rc = E.cmd_extract(SimpleNamespace(dest=tmp))
-got = modes(tmp, "a", "a/b", "e", "a/b/x.sh", "a/y.txt")
-check("evaltool extract: 0755 dirs (new and existing) and 0755/0644 files under umask 077",
-      rc == 0 and got == ["0o755", "0o755", "0o755", "0o755", "0o644"], got)
-check("evaltool extract: the destination itself is not widened", mode(tmp) == 0o700, oct(mode(tmp)))
-shutil.rmtree(tmp)
+with tree() as t:
+    os.mkdir(t.dest + "/e")
+    got = extract(t.dest, [("a/b/x.sh", 0o755), ("a/y.txt", 0o644), ("t.txt", 0o644), ("e", None)])
+    seen = modes(t.dest, "a", "a/b", "e", "a/b/x.sh", "a/y.txt", "t.txt")
+    check("evaltool extract: 0755 dirs (new and existing) and 0755/0644 files under umask 077",
+          got == 0 and seen == ["0o755", "0o755", "0o755", "0o755", "0o644", "0o644"], (got, seen))
+    check("evaltool extract: the destination itself is not widened", mode(t.dest) == 0o700, oct(mode(t.dest)))
+
+with tree() as t:
+    os.symlink(t.outdir, t.dest + "/e")
+    got = extract(t.dest, [("e", None)])
+    check("evaltool extract: a dir entry on a symlink leaving the root fails, outside unchanged",
+          got in LINK and outside_untouched(t), got)
+
+with tree() as t:
+    os.symlink(t.outfile, t.dest + "/x.sh")
+    got = extract(t.dest, [("x.sh", 0o755)])
+    check("evaltool extract: a file entry on a symlink leaving the root fails, outside unchanged",
+          got == "FileExistsError" and outside_untouched(t), got)
+
+with tree() as t:
+    os.symlink(t.outdir, t.dest + "/a")
+    got = extract(t.dest, [("a/y.txt", 0o644)])
+    check("evaltool extract: a parent that is a symlink leaving the root fails, outside unchanged",
+          got == 1 and outside_untouched(t), got)
+
+for name, bits in (("l", None), ("l/z.txt", 0o644)):
+    with tree() as t:
+        os.mkdir(t.dest + "/real")
+        os.symlink(t.dest + "/real", t.dest + "/l")
+        got = extract(t.dest, [(name, bits)])
+        check("evaltool extract: a symlink inside the root is not followed either (entry %s)" % name,
+              got in LINK and mode(t.dest + "/real") == 0o700 and os.listdir(t.dest + "/real") == [], got)
+
+with tree() as t:
+    with open(t.dest + "/y", "wb"):
+        pass
+    got = extract(t.dest, [("y", None)])
+    check("evaltool extract: a dir entry on a regular file fails and leaves its mode",
+          got == "NotADirectoryError" and mode(t.dest + "/y") == 0o600, got)
 
 sys.exit(1 if fails else 0)

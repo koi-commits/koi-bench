@@ -1,5 +1,6 @@
 # never commit credentials, account logs, local reports or configs
 reports/
+wsl/
 **/.credentials.json
 **/auth.json
 *.env
