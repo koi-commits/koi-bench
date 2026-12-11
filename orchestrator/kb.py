@@ -630,22 +630,26 @@ class State:
                                          or status != "collected"):
             raise StateError("invalid claim_status")
         with self.connection("BEGIN IMMEDIATE") as db:
-            row = self._attempt_state(db, attempt_id)
-            previous = row["status"]
-            if not isinstance(status, str) or status not in ATTEMPT_TRANSITIONS[previous]:
-                raise StateError(f"illegal attempt transition {previous} -> {status}")
-            if failure_category is not None and row["failure_category"] not in (None, failure_category):
-                raise StateError("attempt already has a failure category")
-            db.execute(
-                """UPDATE attempts SET status = ?, failure_category = COALESCE(failure_category, ?),
-                                       claim_status = COALESCE(claim_status, ?),
-                                       service_result = COALESCE(service_result, ?),
-                                       exit_status = COALESCE(exit_status, ?),
-                                       artifact_hash = COALESCE(artifact_hash, ?) WHERE attempt_id = ?""",
-                (status, failure_category, claim_status, *(stopped or (None, None)), artifact_hash, attempt_id),
-            )
-            self.append_event(db, row["job_id"], "attempt_status_changed", attempt_id=attempt_id,
-                              previous=previous, status=status, failure_category=failure_category)
+            self._advance_attempt(db, attempt_id, self._attempt_state(db, attempt_id), status,
+                                  failure_category, claim_status, stopped, artifact_hash)
+
+    def _advance_attempt(self, db, attempt_id, row, status, failure_category, claim_status=None,
+                         stopped=None, artifact_hash=None):
+        previous = row["status"]
+        if not isinstance(status, str) or status not in ATTEMPT_TRANSITIONS[previous]:
+            raise StateError(f"illegal attempt transition {previous} -> {status}")
+        if failure_category is not None and row["failure_category"] not in (None, failure_category):
+            raise StateError("attempt already has a failure category")
+        db.execute(
+            """UPDATE attempts SET status = ?, failure_category = COALESCE(failure_category, ?),
+                                   claim_status = COALESCE(claim_status, ?),
+                                   service_result = COALESCE(service_result, ?),
+                                   exit_status = COALESCE(exit_status, ?),
+                                   artifact_hash = COALESCE(artifact_hash, ?) WHERE attempt_id = ?""",
+            (status, failure_category, claim_status, *(stopped or (None, None)), artifact_hash, attempt_id),
+        )
+        self.append_event(db, row["job_id"], "attempt_status_changed", attempt_id=attempt_id,
+                          previous=previous, status=status, failure_category=failure_category)
 
     def record_attempt_failure(self, attempt_id, failure_category):
         """Record a late failure once without changing the attempt state."""
@@ -864,12 +868,23 @@ class State:
         if type(confirmed) is not bool:
             raise StateError("HALT confirmation must be boolean")
         with self.connection("BEGIN IMMEDIATE") as db:
-            db.execute(
-                """INSERT INTO halt_status(singleton, confirmed) VALUES (1, ?)
-                   ON CONFLICT(singleton) DO UPDATE SET confirmed = excluded.confirmed
-                   WHERE halt_status.confirmed = 0""", (confirmed,),
-            )
-            self.append_event(db, None, "halt_observed", confirmed=confirmed)
+            self._record_halt_status(db, confirmed)
+
+    def _record_halt_status(self, db, confirmed):
+        db.execute(
+            """INSERT INTO halt_status(singleton, confirmed) VALUES (1, ?)
+               ON CONFLICT(singleton) DO UPDATE SET confirmed = excluded.confirmed
+               WHERE halt_status.confirmed = 0""", (confirmed,),
+        )
+        self.append_event(db, None, "halt_observed", confirmed=confirmed)
+
+    def quarantine_for_security(self, attempt_id):
+        with self.connection("BEGIN IMMEDIATE") as db:
+            row = self._attempt_state(db, attempt_id)
+            self._record_halt_status(db, False)
+            self._set_job_status(db, self.job(db, row["job_id"]), "quarantined(security_alert)")
+            self._advance_attempt(db, attempt_id, row, "infra_error",
+                                  row["failure_category"] or "sandbox_violation")
 
     def status(self):
         with self.connection("BEGIN") as db:
@@ -932,7 +947,8 @@ def read_tool_json(raw):
 
 def status_errors(obj, attempt_id):
     if (not isinstance(obj, dict) or not obj.keys() <= STATUS_FIELDS
-            or obj.get("attempt_id") != attempt_id or obj.get("verdict") not in VERDICTS):
+            or obj.get("attempt_id") != attempt_id or obj.get("verdict") not in VERDICTS
+            or type(obj.get("clean")) is not bool):
         return ["O05: invalid supervisor status"]
     if obj["verdict"] == "exited":
         result, code = obj.get("service_result"), obj.get("exit_code")
@@ -999,6 +1015,9 @@ class Recovery:
         if errors:
             raise StateError(errors[0])
         verdict = obj["verdict"]
+        if verdict != "running" and not obj["clean"]:
+            self.state.quarantine_for_security(aid)
+            return "infra_error"
         if verdict == "not_launched":
             self.state.advance_attempt(aid, "cancelled", failure_category="infra_crash")
             return "cancelled"
@@ -1025,6 +1044,8 @@ class Recovery:
         return verdict
 
     def recover(self):
+        if self.state.status()["halted"]:
+            return {"halted": True}
         report = self.state.recover_cas(self.inspect)
         with self.state.connection() as db:
             attempts = db.execute(
@@ -1038,6 +1059,8 @@ class Recovery:
             ).fetchall()
         for attempt in attempts:
             self.reconcile(attempt)
+            if self.state.status()["halted"]:
+                return report
         for row in committed:
             self.state.set_job_status(row["job_id"], "promoted")
         return report
@@ -1072,7 +1095,7 @@ class Recovery:
             launch=lambda key: self.call("KB_SUPERVISOR", "launch", key, adapter, timeout),
         )
 
-    def collect(self, job_id, attempt, limit):
+    def collect(self, attempt, limit):
         aid = attempt["attempt_id"]
         reply = self.call("KB_SUPERVISOR", "collect", aid, limit, success=(0, 5))
         obj = read_tool_json(reply.stdout)
@@ -1088,19 +1111,14 @@ class Recovery:
                 or not is_hash(obj["sha256"])):
             raise StateError("O05: invalid collect response")
         self.state.crash(4)
-        if obj["rejected_count"]:
-            self.state.advance_attempt(aid, "collected", failure_category="invalid_output")
-            return
         raw = self.inspect(obj["artifact_path"])
         info = read_inspect(raw)
+        if any(alert["kind"] in ("canary_hit", "secret_fingerprint_hit") for alert in info["security_alerts"]):
+            self.state.quarantine_for_security(aid)
+            return
         if info["source_sha256"] != obj["sha256"]:
             raise StateError("O05: inspect source hash disagrees with collect")
-        if any(alert["kind"] in ("canary_hit", "secret_fingerprint_hit") for alert in info["security_alerts"]):
-            self.state.record_halt_status(False)
-            self.state.set_job_status(job_id, "quarantined(security_alert)")
-            self.state.advance_attempt(aid, "infra_error", failure_category="sandbox_violation")
-            return
-        if not info["ok"]:
+        if obj["rejected_count"] or not info["ok"]:
             self.state.advance_attempt(aid, "collected", failure_category="invalid_output")
             return
         artifact_hash = self.state.store_cas(obj, raw)
@@ -1152,7 +1170,8 @@ class Recovery:
                                  (jid,)).fetchone()
         if job["stage"] == "build":
             if attempt is None or attempt["status"] in ("uncertain", "infra_error", "cancelled"):
-                if attempt is not None and (manifest["mode"] != "engineering" or attempt["attempt_no"] >= 2):
+                attempt_limit = min(manifest["limits"]["max_attempts_per_stage"], 2)
+                if attempt is not None and (manifest["mode"] != "engineering" or attempt["attempt_no"] >= attempt_limit):
                     self.state.set_job_status(jid, "failed")
                     return True
                 deadline = manifest["deadline_at"]
@@ -1164,7 +1183,7 @@ class Recovery:
             elif attempt["status"] in UNFINISHED:
                 verdict = self.reconcile(attempt)
                 if verdict == "exited" and attempt["status"] == "exited":
-                    self.collect(jid, attempt, manifest["limits"]["max_artifact_bytes"])
+                    self.collect(attempt, manifest["limits"]["max_artifact_bytes"])
                 elif verdict == "running" and attempt["status"] == "running":
                     return False
             elif attempt["failure_category"] is None:
