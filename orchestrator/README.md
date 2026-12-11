@@ -57,3 +57,23 @@ PASS test_recipe_stage_matrices_and_review_rounds
 PASS test_record_failure_once_after_exit_or_collection
 PASS test_unknown_local_offset_is_rejected
 ~~~
+
+## CAS 与晋升
+
+`State.store_cas(collect, inspect_json)` 接收 supervisor 的 collect 对象及 evaluator 的原始 JSON 响应。它校验 §5.6 与 ADR-002 A、B1 的哈希绑定，只把 repack 的字节存为只读对象。路径采用 `cas/sha256/<ab>/<hex>`。文件 fsync、rename、目录 fsync 后登记字节哈希。存储对象本身只留下审计证据。
+
+`State.promote(job_id, slot, attempt_id, artifact_hash)` 核对已采集 attempt、成功的 service result、有效的 claim 状态、空的 `failure_category`、CAS 实际字节，以及绑定本 job、attempt、evaluator 和产物的 PASS 记录，再提交晋升。同 slot 的同一哈希返回原提交结果。已有晋升的 slot 收到不同哈希时立即进入 `quarantined(logic_error)`，即使新哈希尚无 PASS，原晋升记录仍保留。
+
+`State.recover_cas(inspect)` 在写事务外重新计算对象字节哈希，并通过调用方提供的 evaluator `inspect(path)` 复核规范化哈希。缺失或损坏的晋升对象使 job 在短写事务中进入 `quarantined(integrity)`。某项复核遇到接口错误时继续复核其他对象，提交已确认的隔离后将第一个错误传递给调用方。全部复核完成后，没有晋升的对象列入孤儿报告并保留。可信告警与调度由 O06 处理，CLI 崩溃注入和恢复流程由 O05 接入。编排器始终以不透明字节处理归档。
+
+实测命令 `python3 -B tests/test_o04_cas.py`。输出节选如下。
+
+~~~
+PASS test_rename_and_dir_fsync_precede_registration_and_promotion
+PASS test_promotion_requires_bound_passing_verification
+PASS test_promotion_refuses_attempt_with_recorded_failure
+PASS test_same_slot_same_hash_is_idempotent_including_concurrent_calls
+PASS test_same_slot_different_hash_quarantines_without_pass_or_cas_object
+PASS test_recovery_reinspects_canonical_hash
+PASS test_recovery_commits_confirmed_damage_even_when_evaluator_times_out
+~~~
