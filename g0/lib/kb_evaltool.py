@@ -385,6 +385,21 @@ def write_repack(path, deliverable, data_store):
     os.replace(tmp, path)
 
 
+def make_dirs_below(dest, rel):
+    """Create dest/rel level by level with 0755 on each: the inherited umask (077) would narrow it (S06).
+    No level is followed if it is a symlink; a symlink or a non-directory raises OSError."""
+    path = dest
+    for part in rel.split("/") if rel else ():
+        path = os.path.join(path, part)
+        if not os.path.lexists(path):
+            os.mkdir(path)
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fchmod(fd, 0o755)
+        finally:
+            os.close(fd)
+
+
 def cmd_extract(args):
     """Extract a tar produced by inspect --repack. Names are re-validated; only files and dirs."""
     dest = os.path.realpath(args.dest)
@@ -400,11 +415,13 @@ def cmd_extract(args):
                 out({"ok": False, "reason": "escape"})
                 return 1
             if m.isdir():
-                os.makedirs(target, mode=0o755, exist_ok=True)
+                make_dirs_below(dest, name)
                 continue
-            os.makedirs(os.path.dirname(target), mode=0o755, exist_ok=True)
-            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o755 if m.mode & 0o111 else 0o644)
+            make_dirs_below(dest, os.path.dirname(name))
+            mode = 0o755 if m.mode & 0o111 else 0o644
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
             with os.fdopen(fd, "wb") as f:
+                os.fchmod(fd, mode)
                 f.write(tf.extractfile(m).read())
             n += 1
     out({"ok": True, "files": n})

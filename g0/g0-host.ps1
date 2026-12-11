@@ -1,6 +1,7 @@
 # koi-bench host script v0.1.0-rc5. NOT yet run on a real machine; no PowerShell parser was available
 # to check it (see CHANGES). Run as your NORMAL Windows user (not Administrator):
-#   powershell -ExecutionPolicy Bypass -File D:\koi-bench\g0\g0-host.ps1 -Stage G0a
+#   powershell -ExecutionPolicy Bypass -File <root>\g0\g0-host.ps1 -Stage G0a
+# <root> is the parent of this script's folder; reports\ and wsl\ are created under it.
 # Stages: G0a (install + offline probes, no logins, no model calls) -> G0b (logins + a few model calls)
 #         -> Authorize -Tier engineering|benchmark -> RunG1 / RunG2 / RunPilot -> Export.  Halt stops everything.
 # Never: touch other WSL distros, run "wsl --shutdown", edit .wslconfig, read existing Claude Code / Codex
@@ -16,7 +17,7 @@ $ErrorActionPreference = 'Stop'
 $env:WSL_UTF8 = '1'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $Distro  = 'kb-lab'
-$Root    = 'D:\koi-bench'
+$Root    = Split-Path $PSScriptRoot -Parent
 $G0Dir   = Join-Path $Root 'g0'
 $Reports = Join-Path $Root 'reports'
 $VmDir   = Join-Path $Root 'wsl\kb-lab'
@@ -27,25 +28,38 @@ $Required = @('kb-provision.sh', 'kb-supervisor', 'kb-relay', 'kb-probe', 'lib\k
 
 function Step([string]$m) { Write-Host "`n=== $m" -ForegroundColor Cyan }
 function Fail([string]$m) { Write-Host "`nSTOPPED: $m" -ForegroundColor Red; exit 1 }
+function InvokeWsl([string[]]$a) {
+    # Every wsl.exe call goes through here. wsl.exe writes warnings, such as the
+    # localhost proxy notice, to stderr, and Windows PowerShell 5.1 under 'Stop' throws on redirected native stderr.
+    # 'Continue' is local to this function; callers judge the result by $LASTEXITCODE. It is set to -1 first because
+    # under 'Continue' a wsl.exe that cannot start would leave the previous (possibly 0) value behind.
+    $ErrorActionPreference = 'Continue'
+    $global:LASTEXITCODE = -1
+    & wsl.exe @a
+}
 function Wsl([string[]]$a) {
     # Output goes to the console only; this function never returns pipeline values.
-    & wsl.exe @a | Out-Host
+    InvokeWsl $a | Out-Host
     if ($LASTEXITCODE -ne 0) { Fail "wsl.exe $($a -join ' ') -> exit $LASTEXITCODE" }
 }
 function InKb([string]$cmd) { Wsl @('-d', $Distro, '-u', 'root', '--', 'bash', '-c', $cmd) }
 function InKbRc([string]$cmd) {
     # R5-02: diagnostic output goes to the host, never into the function's output stream, so the ONLY value
     # returned is one integer exit code.
-    & wsl.exe -d $Distro -u root -- bash -c $cmd | Out-Host
+    InvokeWsl @('-d', $Distro, '-u', 'root', '--', 'bash', '-c', $cmd) | Out-Host
     $code = [int]$LASTEXITCODE
     return $code
 }
 function InKbLog([string]$cmd, [string]$logFile) {
     # Same as InKb, but also keeps a copy of the output in a log file. Returns nothing.
-    # Local 'Continue': in Windows PowerShell 5.1, redirected native stderr would otherwise abort under 'Stop'.
-    $ErrorActionPreference = 'Continue'
-    & wsl.exe -d $Distro -u root -- bash -c $cmd 2>&1 | Tee-Object -FilePath $logFile | Out-Host
+    InvokeWsl @('-d', $Distro, '-u', 'root', '--', 'bash', '-c', $cmd) 2>&1 | Tee-Object -FilePath $logFile | Out-Host
     if ($LASTEXITCODE -ne 0) { Fail "command failed (exit $LASTEXITCODE): $cmd" }
+}
+function RequireNewDistro {
+    # A failed listing says nothing about whether the distro exists, whatever it printed: stop, do not install.
+    $existing = @(InvokeWsl @('-l', '-q') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($LASTEXITCODE -ne 0) { Fail "wsl -l -q failed (exit $LASTEXITCODE): cannot tell whether a distro named $Distro exists" }
+    if ($existing -contains $Distro) { Fail "a distro named $Distro already exists; G0 will not touch it" }
 }
 function PutFile([string]$path, [string]$text) {
     # base64 keeps quotes and non-ASCII text intact across the PowerShell -> wsl.exe boundary
@@ -57,18 +71,66 @@ function Confirm([string]$word, [string[]]$lines) {
     $ans = Read-Host "Type $word to continue (anything else stops)"
     if ($ans -cne $word) { Fail 'not confirmed by koi' }
 }
+function RootAllowed([string]$p) {
+    # The root ends up inside a quoted bash command run as root in kb-lab: local drive paths with plain names only.
+    return $p -match '^[A-Za-z]:(\\[\p{L}\p{Nd} ._()-]*)*$'
+}
+function ClearG0Reports {
+    # The previous run's G0 reports go before this run starts, so a run that stops early or cannot export leaves none.
+    foreach ($f in @('g0-status.json', 'g0-summary.txt')) {
+        $old = Join-Path $Reports $f
+        if (Test-Path $old) { Remove-Item $old -Force }
+    }
+}
+function ExportG0Status {
+    # Read-only copy. The old file goes first: a failed export must not leave the previous run's result behind.
+    $out = Join-Path $Reports 'g0-status.json'
+    if (Test-Path $out) { Remove-Item $out -Force }
+    $raw = (InvokeWsl @('-d', $Distro, '-u', 'root', '--', 'cat', '/var/lib/kb/reports/g0-status.json')) -join "`n"
+    if ($LASTEXITCODE -ne 0 -or -not $raw) {
+        Write-Host "EXPORT FAILED: g0-status.json was not copied to $Reports (exit $LASTEXITCODE)" -ForegroundColor Red
+        return $false
+    }
+    [IO.File]::WriteAllText($out, $raw, (New-Object Text.UTF8Encoding $false))
+    return $true
+}
 function G0Status {
-    $raw = (& wsl.exe -d $Distro -u root -- cat /var/lib/kb/reports/g0-status.json 2>$null) -join "`n"
+    $raw = (InvokeWsl @('-d', $Distro, '-u', 'root', '--', 'cat', '/var/lib/kb/reports/g0-status.json')) -join "`n"
     if ($LASTEXITCODE -ne 0 -or -not $raw) { return $null }
     return ($raw | ConvertFrom-Json)
 }
 function Export {
+    # Returns $true only if both required reports (g0-status.json, g0-summary.txt) were copied. The G1 and pilot
+    # reports are optional: they do not exist before those runs. A file is written only after the command exited 0.
     New-Item -ItemType Directory -Force -Path $Reports | Out-Null
+    $ok = ExportG0Status
     foreach ($f in @('g0-summary.txt', 'g1-report.json', 'pilot-report.json')) {
-        $txt = (& wsl.exe -d $Distro -u root -- bash -c "cat /var/lib/kb/export/$f 2>/dev/null") -join "`n"
-        if ($txt) { $txt | Out-File (Join-Path $Reports $f) -Encoding utf8 }
+        $out = Join-Path $Reports $f
+        $required = $f -eq 'g0-summary.txt'
+        if ($required -and (Test-Path $out)) { Remove-Item $out -Force }
+        $txt = (InvokeWsl @('-d', $Distro, '-u', 'root', '--', 'bash', '-c', "cat /var/lib/kb/export/$f 2>/dev/null")) -join "`n"
+        if ($LASTEXITCODE -eq 0 -and $txt) { $txt | Out-File $out -Encoding utf8; continue }
+        if ($required) {
+            Write-Host "EXPORT FAILED: $f was not copied to $Reports (exit $LASTEXITCODE)" -ForegroundColor Red
+            $ok = $false
+        } else {
+            Write-Host "Optional $f not exported (exit $LASTEXITCODE); a copy already in $Reports is from an earlier export."
+        }
     }
-    Write-Host "Reports copied to $Reports"
+    if ($ok) { Write-Host "Reports copied to $Reports" }
+    return $ok
+}
+function ExportThenCode([int]$rc) {
+    # Exit code of a stage that ends with an export: a missing required report turns success into failure.
+    if (-not (Export) -and $rc -eq 0) { return 1 }
+    return $rc
+}
+function G0aFailure([int]$idleRc, [int]$summaryRc, $st, [bool]$exported) {
+    # Why G0a did not pass, or $null. Each step is judged by its exit code, not only by the status file.
+    if ($idleRc -ne 0) { return "kb-probe idle-check failed (exit $idleRc); see reports\g0-summary.txt" }
+    if ($summaryRc -ne 0 -or -not $st -or $st.status -ne 'G0A_PASS') { return 'G0a did not pass; see reports\g0-summary.txt' }
+    if (-not $exported) { return 'G0a passed inside kb-lab but a required report was not exported; run -Stage Export' }
+    return $null
 }
 function SaveAuth($auth) {
     $json = $auth | ConvertTo-Json -Depth 6
@@ -93,25 +155,27 @@ function ReadProviderLimit([string]$who) {
 
 if ($Stage -eq 'G0a') {
     Step 'Preflight (read-only)'
+    Write-Host "Root: $Root"
+    if (-not (RootAllowed $Root)) { Fail "unsupported root path: $Root (local drive; letters, digits, spaces and . _ ( ) - only)" }
     foreach ($f in $Required) { if (-not (Test-Path (Join-Path $G0Dir $f))) { Fail "missing $f in $G0Dir" } }
     New-Item -ItemType Directory -Force -Path $Reports | Out-Null
-    $ver = & wsl.exe --version
+    $ver = InvokeWsl @('--version')
     if ($LASTEXITCODE -ne 0) { Fail 'wsl --version failed: the Store version of WSL is required (fallback F1)' }
     $ver | Out-File (Join-Path $Reports 'wsl-version.txt') -Encoding utf8
-    $existing = @(& wsl.exe -l -q | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-    if ($existing -contains $Distro) { Fail "a distro named $Distro already exists; G0 will not touch it" }
+    RequireNewDistro
 
     Step 'Authorization tier 1: environment preparation'
     Confirm 'YES-G0A' @(
-        'This creates a NEW WSL distro "kb-lab" under D:\koi-bench\wsl, installs Ubuntu packages and two',
+        "This creates a NEW WSL distro `"kb-lab`" under $Root\wsl, installs Ubuntu packages and two",
         'pinned agent CLIs inside it, and runs offline boundary probes. It makes NO model calls and needs NO login.',
         'It does not touch your other distros, D:\Claude, D:\Codex, or any existing configuration.')
+    ClearG0Reports
     $claudeExp = ReadProviderLimit 'Claude'
     $codexExp = ReadProviderLimit 'Codex'
 
     Step "Create $Distro"
     New-Item -ItemType Directory -Force -Path $VmDir | Out-Null
-    & wsl.exe --install Ubuntu-24.04 --name $Distro --location $VmDir --no-launch
+    InvokeWsl @('--install', 'Ubuntu-24.04', '--name', $Distro, '--location', $VmDir, '--no-launch')
     if ($LASTEXITCODE -ne 0) { Fail 'wsl --install --name failed (WSL too old?). See fallback F1; do not update WSL without deciding.' }
     Write-Host 'If Ubuntu asks to create a user on first start, enter kbadmin and any password (agents never use it).'
 
@@ -140,7 +204,7 @@ if ($Stage -eq 'G0a') {
     SaveAuth $auth
 
     Step 'Resolve agent CLI versions (nothing installed yet)'
-    $resolved = (& wsl.exe -d $Distro -u root -- bash /root/kb-g0/kb-provision.sh resolve) -join "`n"
+    $resolved = (InvokeWsl @('-d', $Distro, '-u', 'root', '--', 'bash', '/root/kb-g0/kb-provision.sh', 'resolve')) -join "`n"
     if ($LASTEXITCODE -ne 0) { Fail 'could not resolve CLI versions (network or proxy problem?). Report it; do not change proxy settings.' }
     Confirm 'YES-VERSIONS' @('These exact versions will be installed and pinned:', $resolved)
     InKb 'cp /var/lib/kb/reports/cli-resolve.json /var/lib/kb/cli-lock.json && chmod 0600 /var/lib/kb/cli-lock.json'
@@ -153,16 +217,16 @@ if ($Stage -eq 'G0a') {
 
     Step 'Offline probes (no model calls)'
     $rc = InKbRc '/usr/local/sbin/kb-probe offline'
-    if (-not ($rc -is [int]) -or $rc -ne 0) { $null = InKbRc '/usr/local/sbin/kb-probe summary'; Export; Fail 'offline probes did not all pass; G0b will not run. Send reports\g0-summary.txt back.' }
+    if (-not ($rc -is [int]) -or $rc -ne 0) { $null = InKbRc '/usr/local/sbin/kb-probe summary'; $null = Export; Fail 'offline probes did not all pass; G0b will not run. Send reports\g0-summary.txt back.' }
 
     Step 'Idle-lifetime probe (about 2 minutes)'
     InKb '/usr/local/sbin/kb-probe idle-start'
     Start-Sleep -Seconds 100
-    $null = InKbRc '/usr/local/sbin/kb-probe idle-check'
-    $null = InKbRc '/usr/local/sbin/kb-probe summary'
-    Export
-    $st = G0Status
-    if (-not $st -or $st.status -ne 'G0A_PASS') { Fail 'G0a did not pass; see reports\g0-summary.txt' }
+    $idleRc = InKbRc '/usr/local/sbin/kb-probe idle-check'
+    $summaryRc = InKbRc '/usr/local/sbin/kb-probe summary'
+    $exported = Export
+    $why = G0aFailure $idleRc $summaryRc (G0Status) $exported
+    if ($why) { Fail $why }
     Write-Host "`nG0a PASSED. Send reports\g0-summary.txt back to the chat before running -Stage G0b." -ForegroundColor Green
     exit 0
 }
@@ -187,7 +251,7 @@ if ($Stage -eq 'G0b') {
     Read-Host 'Press Enter here after both logins are done and the window is closed'
     $rc = InKbRc '/usr/local/sbin/kb-probe online'
     if (-not ($rc -is [int])) { Fail 'internal error: exit code is not a single integer' }
-    Export
+    $rc = ExportThenCode $rc
     $st = G0Status
     Write-Host "`nG0 status: $($st.status)   disabled providers: $($st.disabled_providers -join ', ')"
     Write-Host 'Send reports\g0-summary.txt back to the chat. Nothing is authorized for project work yet.'
@@ -203,7 +267,7 @@ if ($Stage -eq 'Authorize') {
     Step "Authorization tier 3: $Tier"
     # ADR-001 section 4: effective deadline = min(authorization window end, known provider usage limit), set at every Authorize.
     $win = ReadDeadline 'Authorization window end (unattended runs must stop by then), format yyyy-MM-dd HH:mm +08:00'
-    $dlRaw = (& wsl.exe -d $Distro -u root -- cat /var/lib/kb/deadlines.json) -join "`n"
+    $dlRaw = (InvokeWsl @('-d', $Distro, '-u', 'root', '--', 'cat', '/var/lib/kb/deadlines.json')) -join "`n"
     if ($LASTEXITCODE -ne 0 -or -not $dlRaw) { Fail 'cannot read /var/lib/kb/deadlines.json (provider usage limits)' }
     $dl = $dlRaw | ConvertFrom-Json
     $newDl = [ordered]@{}
@@ -228,7 +292,7 @@ if ($Stage -eq 'Authorize') {
     $auth.tiers.$Tier = $true
     $auth.approval = $null
     SaveAuth $auth
-    $hash = (& wsl.exe -d $Distro -u root -- /usr/local/sbin/kb-relay policy-hash /var/lib/kb/authorization.json) -join ''
+    $hash = (InvokeWsl @('-d', $Distro, '-u', 'root', '--', '/usr/local/sbin/kb-relay', 'policy-hash', '/var/lib/kb/authorization.json')) -join ''
     if ($LASTEXITCODE -ne 0) { Fail 'policy hash failed' }
     $auth.approval = [ordered]@{ approved_by = 'koi'; approved_at = (Get-Date).ToUniversalTime().ToString('o'); policy_hash = $hash.Trim() }
     SaveAuth $auth
@@ -239,13 +303,12 @@ if ($Stage -eq 'Authorize') {
 if ($Stage -in @('RunG1', 'RunG2', 'RunPilot')) {
     $mode = @{ RunG1 = 'g1'; RunG2 = 'g2'; RunPilot = 'pilot' }[$Stage]
     Write-Host 'Keep this window open while it runs (it keeps kb-lab alive). Close it or press Ctrl+C to leave; runs resume where they stopped.'
-    & wsl.exe -d $Distro -u root -- /usr/local/sbin/kb-relay $mode | Out-Host
+    InvokeWsl @('-d', $Distro, '-u', 'root', '--', '/usr/local/sbin/kb-relay', $mode) | Out-Host
     $rc = [int]$LASTEXITCODE
-    Export
-    exit $rc
+    exit (ExportThenCode $rc)
 }
 
-if ($Stage -eq 'Export') { Export; exit 0 }
+if ($Stage -eq 'Export') { exit (ExportThenCode 0) }
 
 function HaltVerdict([int]$rc, [string[]]$lines) {
     # True only if wsl.exe exited 0 AND the last non-empty output line (trailing CR removed) is exactly the
@@ -260,7 +323,7 @@ function HaltVerdict([int]$rc, [string[]]$lines) {
 }
 
 if ($Stage -eq 'Halt') {
-    $haltOut = @(& wsl.exe -d $Distro -u root -- /usr/local/sbin/kb-supervisor halt)
+    $haltOut = @(InvokeWsl @('-d', $Distro, '-u', 'root', '--', '/usr/local/sbin/kb-supervisor', 'halt'))
     $haltRc = [int]$LASTEXITCODE
     $haltOut | Out-Host
     if (HaltVerdict $haltRc $haltOut) {
