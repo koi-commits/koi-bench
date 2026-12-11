@@ -216,6 +216,7 @@ class StateTests(unittest.TestCase):
             ("planned", "running"), ("running", "exited"), ("exited", "collected"),
             ("planned", "uncertain"), ("planned", "infra_error"), ("planned", "cancelled"),
             ("running", "uncertain"), ("running", "infra_error"), ("running", "cancelled"),
+            ("exited", "uncertain"), ("exited", "infra_error"), ("exited", "cancelled"),
         }
         for previous in statuses:
             for current in statuses:

@@ -10,8 +10,10 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+import subprocess
 import sys
 from tempfile import NamedTemporaryFile
+from uuid import uuid4
 
 
 MANIFEST_FIELDS = (
@@ -35,6 +37,30 @@ DEADLINE = re.compile(
     r"(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
 )
 TIMEOUT = re.compile(r"[1-9][0-9]{0,2}")
+CRASHPOINTS = (
+    "after_intent_commit", "after_supervisor_launch", "after_running_commit", "after_collect",
+    "after_cas_write", "before_promotion_commit", "after_promotion_commit", "after_verification_record",
+)
+
+
+class CrashPoint:
+    def __init__(self, value):
+        if not isinstance(value, str):
+            raise ManifestError("O05: invalid KB_CRASHPOINT")
+        match = re.fullmatch(r"(CP[1-8]|[a-z_]+)(?::([1-9][0-9]*))?", value)
+        if not match or not (match[1].startswith("CP") or match[1] in CRASHPOINTS):
+            raise ManifestError("O05: invalid KB_CRASHPOINT")
+        self.target = int(match[1][2:]) if match[1].startswith("CP") else CRASHPOINTS.index(match[1]) + 1
+        try:
+            self.remaining = int(match[2] or "1")
+        except ValueError as exc:
+            raise ManifestError("O05: invalid crashpoint occurrence") from exc
+
+    def __call__(self, point):
+        if point == self.target:
+            self.remaining -= 1
+            if self.remaining == 0:
+                os._exit(137)
 
 
 class ManifestError(ValueError):
@@ -139,6 +165,8 @@ def read_environment(env):
             raise ManifestError(f"{key}: expected an integer from 1 to 300")
         config[key] = int(value)
     config["KB_NOW"] = parse_timestamp(env["KB_NOW"], "KB_NOW") if "KB_NOW" in env else None
+    if "KB_CRASHPOINT" in env:
+        config["KB_CRASHPOINT"] = CrashPoint(env["KB_CRASHPOINT"])
     return config
 
 
@@ -245,7 +273,7 @@ JOB_STATUSES = (JOB_TRANSITIONS.keys() - JOB_REASONS.keys()) | {
 ATTEMPT_TRANSITIONS = {
     "planned": {"running", "uncertain", "infra_error", "cancelled"},
     "running": {"exited", "uncertain", "infra_error", "cancelled"},
-    "exited": {"collected"},
+    "exited": {"collected", "uncertain", "infra_error", "cancelled"},
     "collected": set(),
     "uncertain": set(),
     "infra_error": set(),
@@ -430,11 +458,12 @@ CREATE TABLE IF NOT EXISTS halt_status (
 class State:
     """The control domain owns this database and serializes its writers."""
 
-    def __init__(self, root, now=None):
+    def __init__(self, root, now=None, crash=None):
         self.root = Path(root)
         self.registrations = self.root / "jobs"
         self.database = self.root / "state.sqlite3"
         self.now = now
+        self.crash = crash or (lambda point: None)
         self.registrations.mkdir(parents=True, exist_ok=True)
         with self.connection() as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -576,9 +605,12 @@ class State:
     def start_attempt(self, job_id, attempt_id, adapter_id, configuration_hash, input_hash, *, prepare, launch):
         """Commit intent, then call prepare and launch, which raise on failure (§5.2)."""
         self.plan_attempt(job_id, attempt_id, adapter_id, configuration_hash, input_hash)
+        self.crash(1)
         prepare(attempt_id)
         launch(attempt_id)
+        self.crash(2)
         self.advance_attempt(attempt_id, "running")
+        self.crash(3)
 
     @staticmethod
     def _attempt_state(db, attempt_id):
@@ -588,7 +620,8 @@ class State:
             raise StateError("unknown attempt")
         return row
 
-    def advance_attempt(self, attempt_id, status, *, failure_category=None, claim_status=None):
+    def advance_attempt(self, attempt_id, status, *, failure_category=None, claim_status=None,
+                        stopped=None, artifact_hash=None):
         if not isinstance(attempt_id, str):
             raise StateError("invalid attempt_id")
         if failure_category is not None and failure_category not in FAILURE_CATEGORIES:
@@ -597,19 +630,26 @@ class State:
                                          or status != "collected"):
             raise StateError("invalid claim_status")
         with self.connection("BEGIN IMMEDIATE") as db:
-            row = self._attempt_state(db, attempt_id)
-            previous = row["status"]
-            if not isinstance(status, str) or status not in ATTEMPT_TRANSITIONS[previous]:
-                raise StateError(f"illegal attempt transition {previous} -> {status}")
-            if failure_category is not None and row["failure_category"] not in (None, failure_category):
-                raise StateError("attempt already has a failure category")
-            db.execute(
-                """UPDATE attempts SET status = ?, failure_category = COALESCE(failure_category, ?),
-                                       claim_status = COALESCE(claim_status, ?) WHERE attempt_id = ?""",
-                (status, failure_category, claim_status, attempt_id),
-            )
-            self.append_event(db, row["job_id"], "attempt_status_changed", attempt_id=attempt_id,
-                              previous=previous, status=status, failure_category=failure_category)
+            self._advance_attempt(db, attempt_id, self._attempt_state(db, attempt_id), status,
+                                  failure_category, claim_status, stopped, artifact_hash)
+
+    def _advance_attempt(self, db, attempt_id, row, status, failure_category, claim_status=None,
+                         stopped=None, artifact_hash=None):
+        previous = row["status"]
+        if not isinstance(status, str) or status not in ATTEMPT_TRANSITIONS[previous]:
+            raise StateError(f"illegal attempt transition {previous} -> {status}")
+        if failure_category is not None and row["failure_category"] not in (None, failure_category):
+            raise StateError("attempt already has a failure category")
+        db.execute(
+            """UPDATE attempts SET status = ?, failure_category = COALESCE(failure_category, ?),
+                                   claim_status = COALESCE(claim_status, ?),
+                                   service_result = COALESCE(service_result, ?),
+                                   exit_status = COALESCE(exit_status, ?),
+                                   artifact_hash = COALESCE(artifact_hash, ?) WHERE attempt_id = ?""",
+            (status, failure_category, claim_status, *(stopped or (None, None)), artifact_hash, attempt_id),
+        )
+        self.append_event(db, row["job_id"], "attempt_status_changed", attempt_id=attempt_id,
+                          previous=previous, status=status, failure_category=failure_category)
 
     def record_attempt_failure(self, attempt_id, failure_category):
         """Record a late failure once without changing the attempt state."""
@@ -764,7 +804,9 @@ class State:
             db.execute("INSERT INTO promotions VALUES (?, ?, ?, ?)", (job_id, slot, artifact_hash, attempt_id))
             self.append_event(db, job_id, "artifact_promoted", slot=slot, attempt_id=attempt_id,
                               artifact_hash=artifact_hash)
-            return {"status": "ok", "deduplicated": False}
+            self.crash(6)
+        self.crash(7)
+        return {"status": "ok", "deduplicated": False}
 
     def recover_cas(self, inspect):
         """Commit confirmed quarantines before reporting an unconfirmed inspection."""
@@ -826,12 +868,23 @@ class State:
         if type(confirmed) is not bool:
             raise StateError("HALT confirmation must be boolean")
         with self.connection("BEGIN IMMEDIATE") as db:
-            db.execute(
-                """INSERT INTO halt_status(singleton, confirmed) VALUES (1, ?)
-                   ON CONFLICT(singleton) DO UPDATE SET confirmed = excluded.confirmed
-                   WHERE halt_status.confirmed = 0""", (confirmed,),
-            )
-            self.append_event(db, None, "halt_observed", confirmed=confirmed)
+            self._record_halt_status(db, confirmed)
+
+    def _record_halt_status(self, db, confirmed):
+        db.execute(
+            """INSERT INTO halt_status(singleton, confirmed) VALUES (1, ?)
+               ON CONFLICT(singleton) DO UPDATE SET confirmed = excluded.confirmed
+               WHERE halt_status.confirmed = 0""", (confirmed,),
+        )
+        self.append_event(db, None, "halt_observed", confirmed=confirmed)
+
+    def quarantine_for_security(self, attempt_id):
+        with self.connection("BEGIN IMMEDIATE") as db:
+            row = self._attempt_state(db, attempt_id)
+            self._record_halt_status(db, False)
+            self._set_job_status(db, self.job(db, row["job_id"]), "quarantined(security_alert)")
+            self._advance_attempt(db, attempt_id, row, "infra_error",
+                                  row["failure_category"] or "sandbox_violation")
 
     def status(self):
         with self.connection("BEGIN") as db:
@@ -867,6 +920,306 @@ def submit_manifest(root, raw):
     return State(root).submit(obj)
 
 
+VERDICTS = ("not_launched", "running", "exited", "infra_error", "uncertain")
+STATUS_FIELDS = {
+    "attempt_id", "user", "intent", "started", "stopped", "clean", "active", "verdict",
+    "collected", "service_result", "exit_code", "output_tail", "load", "cgroup_procs", "user_procs",
+}
+VERIFY_FIELDS = (
+    "schema_version", "verification_id", "attempt_id", "evaluator_id", "evaluator_version",
+    "evaluator_hash", "sandbox_profile_id", "artifact_hash", "status", "checks_total",
+    "checks_passed", "duration_ms", "evidence_ref",
+)
+VERIFY_FAILURES = {
+    "fail": "task_failure", "invalid": "invalid_output", "timeout": "timeout", "infra_error": "infra_crash",
+}
+UNFINISHED = ("planned", "running", "exited")
+
+
+def read_tool_json(raw):
+    try:
+        obj = strict_loads(raw)
+        canonical_json(obj)
+        return obj
+    except ManifestError as exc:
+        raise StateError("O05: invalid tool JSON") from exc
+
+
+def status_errors(obj, attempt_id):
+    if (not isinstance(obj, dict) or not obj.keys() <= STATUS_FIELDS
+            or obj.get("attempt_id") != attempt_id or obj.get("verdict") not in VERDICTS
+            or type(obj.get("clean")) is not bool):
+        return ["O05: invalid supervisor status"]
+    if obj["verdict"] == "exited":
+        result, code = obj.get("service_result"), obj.get("exit_code")
+        stopped = obj.get("stopped")
+        if (not isinstance(result, str) or not result or "exit_code" not in obj
+                or stopped != {"result": result, "exit_code": code}
+                or type(stopped["exit_code"]) is not type(code)
+                or (code is not None and (type(code) is not int or not 0 <= code < 2**63))
+                or (result == "success" and (type(code) is not int or code != 0))):
+            return ["O05: invalid stopped result"]
+    return []
+
+
+def verification_errors(obj, attempt_id, evaluator_id, artifact_hash):
+    errors = field_errors(obj, VERIFY_FIELDS, "O05", "verification")
+    if errors:
+        return errors
+    if (obj["schema_version"] != "0.1" or obj["attempt_id"] != attempt_id
+            or obj["evaluator_id"] != evaluator_id or obj["artifact_hash"] != artifact_hash
+            or not is_hash(obj["evaluator_hash"], HASH_REF)
+            or obj["sandbox_profile_id"] not in ("driver", "scenario")
+            or any(not isinstance(obj[key], str) or not obj[key].strip()
+                   for key in ("verification_id", "evaluator_version", "evidence_ref"))):
+        return ["O05: verification identity or binding is invalid"]
+    if any(type(obj[key]) is not int or not 0 <= obj[key] < 2**63
+           for key in ("checks_total", "checks_passed", "duration_ms")):
+        return ["O05: verification counts or duration are invalid"]
+    total, passed, status = obj["checks_total"], obj["checks_passed"], obj["status"]
+    if (status not in ("pass", *VERIFY_FAILURES) or passed > total or (total == 0 and status != "invalid")
+            or (status == "pass" and passed != total)):
+        return ["O05: verification decision is inconsistent with check counts"]
+    return []
+
+
+class Recovery:
+    """Reconcile durable checkpoints using the supervisor and evaluator contracts."""
+
+    def __init__(self, state, environment, timeout):
+        self.state = state
+        self.environment = environment
+        self.timeout = timeout
+
+    def call(self, tool, *args, input_data=None, success=(0,)):
+        executable = self.environment.get(tool)
+        if not executable:
+            raise StateError(f"O05: {tool} is required for {args[0]}")
+        try:
+            result = subprocess.run([executable, *map(str, args)], input=input_data,
+                                    env=self.environment, capture_output=True, check=False,
+                                    timeout=self.timeout if tool == "KB_EVALUATOR" else 120)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise StateError(f"O05: {tool} {args[0]} could not complete") from exc
+        if result.returncode not in success:
+            raise StateError(f"O05: {tool} {args[0]} exited {result.returncode}")
+        return result
+
+    def inspect(self, path):
+        return self.call("KB_EVALUATOR", "inspect", path).stdout
+
+    def reconcile(self, attempt):
+        aid, previous = attempt["attempt_id"], attempt["status"]
+        obj = read_tool_json(self.call("KB_SUPERVISOR", "status", aid).stdout)
+        errors = status_errors(obj, aid)
+        if errors:
+            raise StateError(errors[0])
+        verdict = obj["verdict"]
+        if verdict != "running" and not obj["clean"]:
+            self.state.quarantine_for_security(aid)
+            return "infra_error"
+        if verdict == "not_launched":
+            self.state.advance_attempt(aid, "cancelled", failure_category="infra_crash")
+            return "cancelled"
+        if verdict == "uncertain":
+            self.state.advance_attempt(aid, "uncertain", failure_category="uncertain")
+            return "uncertain"
+        if verdict == "infra_error":
+            self.state.advance_attempt(aid, "infra_error", failure_category="infra_crash")
+            return verdict
+        if previous == "exited" and verdict == "running":
+            raise StateError("O05: supervisor reports an exited attempt as running")
+        if previous == "planned":
+            self.state.advance_attempt(aid, "running")
+            previous = "running"
+        if verdict == "exited":
+            stopped = obj["service_result"], obj["exit_code"]
+            if previous == "running":
+                self.state.advance_attempt(aid, "exited", stopped=stopped)
+            else:
+                with self.state.connection() as db:
+                    db.execute("""UPDATE attempts SET service_result = ?, exit_status = ?
+                                  WHERE attempt_id = ? AND status = 'exited' AND service_result IS NULL""",
+                               (*stopped, aid))
+        return verdict
+
+    def recover(self):
+        if self.state.status()["halted"]:
+            return {"halted": True}
+        report = self.state.recover_cas(self.inspect)
+        with self.state.connection() as db:
+            attempts = db.execute(
+                """SELECT a.attempt_id, a.status FROM attempts a JOIN jobs j USING (job_id)
+                   WHERE j.status = 'active' AND a.status IN ('planned','running','exited')
+                   ORDER BY a.rowid""",
+            ).fetchall()
+            committed = db.execute(
+                """SELECT DISTINCT j.job_id FROM jobs j JOIN promotions p USING (job_id)
+                   WHERE j.status = 'active' AND j.stage = 'promote' AND p.slot LIKE 'final#%'""",
+            ).fetchall()
+        for attempt in attempts:
+            self.reconcile(attempt)
+            if self.state.status()["halted"]:
+                return report
+        for row in committed:
+            self.state.set_job_status(row["job_id"], "promoted")
+        return report
+
+    def promote_verified(self, job_id, slot, aid, artifact_hash):
+        try:
+            return self.state.promote(job_id, slot, aid, artifact_hash)
+        except CasIntegrityError:
+            try:
+                self.state.recover_cas(self.inspect)
+            finally:
+                # An object may have failed integrity before its first promotion.
+                with self.state.connection("BEGIN IMMEDIATE") as db:
+                    job = self.state.job(db, job_id)
+                    if job["status"] == "active":
+                        self.state._set_job_status(db, job, "quarantined(integrity)")
+            return {"status": "quarantined(integrity)", "deduplicated": False}
+
+    def start(self, job, manifest):
+        adapter = manifest["roles"]["builder"]
+        reference = manifest["input_ref"]
+        path = self.state.root / "inputs" / (reference[7:] + ".tar")
+        with path.open("rb") as source:
+            data = source.read((64 << 20) + 1)
+        if len(data) > 64 << 20 or sha256_ref(data) != reference:
+            raise StateError("O05: frozen input does not match input_ref")
+        aid = "att-" + uuid4().hex
+        timeout = manifest["limits"]["timeout_seconds"]
+        self.state.start_attempt(
+            job["job_id"], aid, adapter, sha256_ref(job["manifest"]), reference,
+            prepare=lambda key: self.call("KB_SUPERVISOR", "prepare", key, "kb-" + adapter, input_data=data),
+            launch=lambda key: self.call("KB_SUPERVISOR", "launch", key, adapter, timeout),
+        )
+
+    def collect(self, attempt, limit):
+        aid = attempt["attempt_id"]
+        reply = self.call("KB_SUPERVISOR", "collect", aid, limit, success=(0, 5))
+        obj = read_tool_json(reply.stdout)
+        fields = ("status", "bytes", "sha256", "rejected_count", "artifact_path")
+        if (field_errors(obj, fields, "O05", "collect") or type(obj["bytes"]) is not int
+                or obj["bytes"] < 0 or type(obj["rejected_count"]) is not int or obj["rejected_count"] < 0):
+            raise StateError("O05: invalid collect response")
+        if (reply.returncode == 5 and obj["status"] == "too_large"
+                and obj["artifact_path"] is None and obj["sha256"] is None):
+            self.state.advance_attempt(aid, "collected", failure_category="invalid_output")
+            return
+        if (reply.returncode != 0 or obj["status"] != "ok" or obj["bytes"] > limit or not absolute_path(obj["artifact_path"])
+                or not is_hash(obj["sha256"])):
+            raise StateError("O05: invalid collect response")
+        self.state.crash(4)
+        raw = self.inspect(obj["artifact_path"])
+        info = read_inspect(raw)
+        if any(alert["kind"] in ("canary_hit", "secret_fingerprint_hit") for alert in info["security_alerts"]):
+            self.state.quarantine_for_security(aid)
+            return
+        if info["source_sha256"] != obj["sha256"]:
+            raise StateError("O05: inspect source hash disagrees with collect")
+        if obj["rejected_count"] or not info["ok"]:
+            self.state.advance_attempt(aid, "collected", failure_category="invalid_output")
+            return
+        artifact_hash = self.state.store_cas(obj, raw)
+        self.state.crash(5)
+        service = attempt["service_result"]
+        failure = (("timeout" if service == "timeout" else "unclassified") if service != "success"
+                   else ("invalid_output" if info["claim_status"] != "valid" else None))
+        self.state.advance_attempt(aid, "collected", artifact_hash=artifact_hash,
+                                   claim_status=info["claim_status"], failure_category=failure)
+
+    def verify(self, manifest, attempt):
+        jid, aid, artifact_hash = manifest["job_id"], attempt["attempt_id"], attempt["artifact_hash"]
+        evaluator = manifest["evaluator_id"]
+        with self.state.connection() as db:
+            previous = db.execute(
+                """SELECT status FROM verifications WHERE job_id = ? AND attempt_id = ?
+                   AND evaluator_id = ? AND artifact_hash = ? ORDER BY rowid LIMIT 1""",
+                (jid, aid, evaluator, artifact_hash),
+            ).fetchone()
+            if previous:
+                return previous["status"]
+            path, _ = self.state._check_cas(db, artifact_hash)
+        obj = read_tool_json(self.call("KB_EVALUATOR", "verify", path, evaluator, aid).stdout)
+        errors = verification_errors(obj, aid, evaluator, artifact_hash)
+        if errors:
+            raise StateError(errors[0])
+        with self.state.connection("BEGIN IMMEDIATE") as db:
+            db.execute(
+                """INSERT INTO verifications
+                   (schema_version, verification_id, attempt_id, evaluator_id, evaluator_version, evaluator_hash,
+                    sandbox_profile_id, artifact_hash, status, checks_total, checks_passed, duration_ms,
+                    evidence_ref, job_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (*(obj[field] for field in VERIFY_FIELDS), jid),
+            )
+        self.state.crash(8)
+        return obj["status"]
+
+    def step(self, job):
+        jid = job["job_id"]
+        manifest = strict_loads(job["manifest"])
+        if manifest["recipe_id"] != "single-v1":
+            raise StateError("O05: run supports single-v1; the scheduler is implemented in O06")
+        if job["status"] == "queued":
+            self.state.set_job_status(jid, "active")
+            return True
+        with self.state.connection() as db:
+            attempt = db.execute("SELECT * FROM attempts WHERE job_id = ? ORDER BY attempt_no DESC LIMIT 1",
+                                 (jid,)).fetchone()
+        if job["stage"] == "build":
+            if attempt is None or attempt["status"] in ("uncertain", "infra_error", "cancelled"):
+                attempt_limit = min(manifest["limits"]["max_attempts_per_stage"], 2)
+                if attempt is not None and (manifest["mode"] != "engineering" or attempt["attempt_no"] >= attempt_limit):
+                    self.state.set_job_status(jid, "failed")
+                    return True
+                deadline = manifest["deadline_at"]
+                now = self.state.now or datetime.now(timezone.utc)
+                if deadline is not None and now >= parse_timestamp(deadline, "deadline_at"):
+                    self.state.set_job_status(jid, "blocked(deadline_guard)")
+                    return True
+                self.start(job, manifest)
+            elif attempt["status"] in UNFINISHED:
+                verdict = self.reconcile(attempt)
+                if verdict == "exited" and attempt["status"] == "exited":
+                    self.collect(attempt, manifest["limits"]["max_artifact_bytes"])
+                elif verdict == "running" and attempt["status"] == "running":
+                    return False
+            elif attempt["failure_category"] is None:
+                self.state.advance_stage(jid, "verify")
+            else:
+                self.state.set_job_status(jid, "failed")
+        elif job["stage"] == "verify":
+            status = self.verify(manifest, attempt)
+            if status == "pass":
+                self.state.advance_stage(jid, "promote")
+            else:
+                if attempt["failure_category"] is None:
+                    self.state.record_attempt_failure(attempt["attempt_id"], VERIFY_FAILURES[status])
+                self.state.set_job_status(jid, "failed")
+        elif job["stage"] == "promote":
+            result = self.promote_verified(jid, f"final#{job['round']}", attempt["attempt_id"], attempt["artifact_hash"])
+            if result["status"] == "ok":
+                self.state.set_job_status(jid, "promoted")
+        else:
+            raise StateError("O05: invalid single-v1 stage")
+        return True
+
+    def run(self, max_steps):
+        self.recover()
+        steps = 0
+        while steps < max_steps and not self.state.status()["halted"]:
+            with self.state.connection() as db:
+                job = db.execute("SELECT * FROM jobs WHERE status IN ('queued','active') ORDER BY rowid LIMIT 1").fetchone()
+            if job is None or not self.step(job):
+                break
+            steps += 1
+        if self.state.status().get("halt", {}).get("reason") == "halt_unconfirmed":
+            raise StateError("O05: halt_unconfirmed")
+        return {"steps": steps}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
@@ -874,14 +1227,24 @@ def main(argv=None):
     commands.add_parser("init")
     commands.add_parser("submit").add_argument("manifest", type=Path)
     commands.add_parser("status").add_argument("--json", action="store_true", required=True)
+    commands.add_parser("recover")
+    run = commands.add_parser("run")
+    run.add_argument("--until-idle", action="store_true", required=True)
+    run.add_argument("--max-steps", type=int, default=2**63 - 1)
     args = parser.parse_args(argv)
     try:
         config = read_environment(os.environ)
         if args.command == "submit":
             result = submit_manifest(args.root, args.manifest.read_bytes())
         else:
-            state = State(args.root, now=config["KB_NOW"])
-            result = state.status() if args.command == "status" else {}
+            if args.command == "run" and args.max_steps < 0:
+                raise ManifestError("O05: --max-steps must be nonnegative")
+            state = State(args.root, now=config["KB_NOW"], crash=config.get("KB_CRASHPOINT"))
+            if args.command in ("run", "recover"):
+                controller = Recovery(state, os.environ, config["KB_EVAL_TIMEOUT_S"])
+                result = controller.recover() if args.command == "recover" else controller.run(args.max_steps)
+            else:
+                result = state.status() if args.command == "status" else {}
     except ManifestError as exc:
         print(exc, file=sys.stderr)
         return 2
