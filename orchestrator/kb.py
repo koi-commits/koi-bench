@@ -742,12 +742,16 @@ class State:
                                  (job_id, slot)).fetchone()
             if job["status"].startswith("quarantined("):
                 raise CasError("job is quarantined")
-            duplicate = current is not None and current["artifact_hash"] == artifact_hash
+            if current is not None and current["artifact_hash"] != artifact_hash:
+                self._set_job_status(db, job, "quarantined(logic_error)")
+                return {"status": "quarantined(logic_error)", "deduplicated": False}
+            duplicate = current is not None
             bound_attempt = current["attempt_id"] if duplicate else attempt_id
             attempt = db.execute(
                 """SELECT 1 FROM attempts
                    WHERE job_id = ? AND attempt_id = ? AND status = 'collected'
-                     AND claim_status = 'valid' AND service_result = 'success' AND artifact_hash = ?""",
+                     AND claim_status = 'valid' AND service_result = 'success' AND artifact_hash = ?
+                     AND failure_category IS NULL""",
                 (job_id, bound_attempt, artifact_hash),
             ).fetchone()
             if attempt is None or not self._has_pass(db, job, bound_attempt, artifact_hash):
@@ -755,9 +759,6 @@ class State:
             self._check_cas(db, artifact_hash)
             if duplicate:
                 return {"status": "ok", "deduplicated": True}
-            if current is not None:
-                self._set_job_status(db, job, "quarantined(logic_error)")
-                return {"status": "quarantined(logic_error)", "deduplicated": False}
             if job["status"] != "active":
                 raise CasError("a new promotion requires an active job")
             db.execute("INSERT INTO promotions VALUES (?, ?, ?, ?)", (job_id, slot, artifact_hash, attempt_id))
@@ -766,14 +767,20 @@ class State:
             return {"status": "ok", "deduplicated": False}
 
     def recover_cas(self, inspect):
-        """Report orphans and quarantine jobs with missing or changed promoted objects."""
-        with self.connection("BEGIN IMMEDIATE") as db:
+        """Commit confirmed quarantines before reporting an unconfirmed inspection."""
+        mismatched = set()
+        errors = []
+        with self.connection() as db:
             promoted = {row[0] for row in db.execute("SELECT DISTINCT artifact_hash FROM promotions")}
-            mismatched = set()
             for artifact_hash in sorted(promoted):
                 try:
                     path, digest = self._check_cas(db, artifact_hash)
-                    inspected = read_inspect(inspect(path))
+                    try:
+                        inspected = read_inspect(inspect(path))
+                    except Exception as exc:
+                        # An evaluator failure does not establish what happened to this object.
+                        errors.append(exc)
+                        continue
                     if inspected["source_sha256"] != digest or (
                         inspected["ok"] and inspected["canonical_hash"] != artifact_hash
                     ):
@@ -783,27 +790,36 @@ class State:
                     self._check_cas(db, artifact_hash)
                 except CasIntegrityError:
                     mismatched.add(artifact_hash)
-            affected = set()
-            for row in db.execute("SELECT DISTINCT job_id, artifact_hash FROM promotions ORDER BY job_id"):
-                if row["artifact_hash"] not in mismatched or row["job_id"] in affected:
-                    continue
-                job = self.job(db, row["job_id"])
-                if not job["status"].startswith("quarantined("):
-                    self._set_job_status(db, job, "quarantined(integrity)")
-                affected.add(row["job_id"])
-            directory = self.root / "cas" / "sha256"
-            orphans = []
-            if directory.is_dir() and not directory.is_symlink() and not directory.parent.is_symlink():
-                for prefix in directory.iterdir():
-                    if not re.fullmatch(r"[0-9a-f]{2}", prefix.name) or prefix.is_symlink() or not prefix.is_dir():
+                except (CasError, OSError) as exc:
+                    errors.append(exc)
+
+        affected = set()
+        if mismatched:
+            with self.connection("BEGIN IMMEDIATE") as db:
+                for row in db.execute("SELECT DISTINCT job_id, artifact_hash FROM promotions ORDER BY job_id"):
+                    if row["artifact_hash"] not in mismatched or row["job_id"] in affected:
                         continue
-                    for path in prefix.iterdir():
-                        ref = "sha256:" + path.name
-                        if (is_hash(path.name) and prefix.name == path.name[:2]
-                                and not path.is_symlink() and path.is_file() and ref not in promoted):
-                            orphans.append(ref)
-            orphans.sort()
-            return {"orphan_objects": orphans, "affected_jobs": sorted(affected)}
+                    job = self.job(db, row["job_id"])
+                    if not job["status"].startswith("quarantined("):
+                        self._set_job_status(db, job, "quarantined(integrity)")
+                    affected.add(row["job_id"])
+        if errors:
+            raise errors[0]
+
+        with self.connection() as db:
+            promoted = {row[0] for row in db.execute("SELECT DISTINCT artifact_hash FROM promotions")}
+        directory = self.root / "cas" / "sha256"
+        orphans = []
+        if directory.is_dir() and not directory.is_symlink() and not directory.parent.is_symlink():
+            for prefix in directory.iterdir():
+                if not re.fullmatch(r"[0-9a-f]{2}", prefix.name) or prefix.is_symlink() or not prefix.is_dir():
+                    continue
+                for path in prefix.iterdir():
+                    ref = "sha256:" + path.name
+                    if (is_hash(path.name) and prefix.name == path.name[:2]
+                            and not path.is_symlink() and path.is_file() and ref not in promoted):
+                        orphans.append(ref)
+        return {"orphan_objects": sorted(orphans), "affected_jobs": sorted(affected)}
 
     def record_halt_status(self, confirmed):
         """Record a trusted HALT observation for status, without initiating HALT."""

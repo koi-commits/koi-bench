@@ -49,8 +49,8 @@ class CasTests(unittest.TestCase):
         collect, inspected = self.replies(artifact_hash)
         return self.state.store_cas(collect, json.dumps(inspected))
 
-    def accept(self, attempt_id="attempt-1", artifact_hash=HASH, **changes):
-        self.state.start_attempt(JOB, attempt_id, "codex", HASH, HASH, prepare=Mock(), launch=Mock())
+    def accept(self, attempt_id="attempt-1", artifact_hash=HASH, *, job_id=JOB, **changes):
+        self.state.start_attempt(job_id, attempt_id, "codex", HASH, HASH, prepare=Mock(), launch=Mock())
         self.state.advance_attempt(attempt_id, "exited")
         self.state.advance_attempt(attempt_id, "collected", claim_status=changes.get("claim_status", "valid"))
         # O06 supplies the production write path for these §4.3 fields.
@@ -59,11 +59,11 @@ class CasTests(unittest.TestCase):
                        (changes.get("service_result", "success"), artifact_hash, attempt_id))
 
     def verify(self, verification_id="v1", attempt_id="attempt-1", artifact_hash=HASH,
-               evaluator_id=EVALUATOR, status="pass"):
+               evaluator_id=EVALUATOR, status="pass", *, job_id=JOB, count=2):
         with self.state.connection() as db:
             db.execute("INSERT INTO verifications VALUES "
-                       "('0.1',?,?,?,?,'1',?,'driver',?,?,2,2,1,'evidence-1')",
-                       (verification_id, JOB, attempt_id, evaluator_id, HASH, artifact_hash, status))
+                       "('0.1',?,?,?,?,'1',?,'driver',?,?,?,?,1,'evidence-1')",
+                       (verification_id, job_id, attempt_id, evaluator_id, HASH, artifact_hash, status, count, count))
 
     def promote(self, slot="final#0", attempt_id="attempt-1", artifact_hash=HASH):
         return self.state.promote(JOB, slot, attempt_id, artifact_hash)
@@ -161,6 +161,35 @@ class CasTests(unittest.TestCase):
                 self.state.store_cas(collect, raw)
         self.assertFalse(self.state.cas_path(HASH).exists())
 
+    def test_collect_requires_integer_counts_and_absolute_path(self):
+        collect, inspected = self.replies()
+        path = Path(collect["artifact_path"])
+        path.write_bytes(b"x")
+        collect.update(bytes=1, sha256=sha(b"x"))
+        inspected["source_sha256"] = collect["sha256"]
+        raw = json.dumps(inspected)
+        for changes in ({"bytes": True}, {"rejected_count": False}, {"artifact_path": path.name}):
+            with self.subTest(changes=changes), self.assertRaisesRegex(kb.CasError, "admissible artifact"):
+                self.state.store_cas(dict(collect, **changes), raw)
+        self.assertEqual(self.state.store_cas(collect, raw), HASH)
+
+    def test_inspect_envelope_requires_consistent_decisions_and_known_statuses(self):
+        _, inspected = self.replies()
+        for changes in ({"reasons": ["unexpected"]}, {"claim_status": "unknown", "claim": None},
+                        {"findings_status": "unknown"}):
+            with self.subTest(changes=changes), self.assertRaises(kb.CasError):
+                kb.read_inspect(json.dumps(dict(inspected, **changes)))
+
+    def test_rejected_inspect_envelope_validates_alert_keys_and_no_repack(self):
+        _, inspected = self.replies()
+        rejected = dict(inspected, ok=False, reasons=["rejected"], canonical_hash=None,
+                        repacked_path=None, repacked_sha256=None)
+        self.assertEqual(kb.read_inspect(json.dumps(rejected)), rejected)
+        for changes in ({"security_alerts": [{"kind": "other", "detail": "note", "extra": 1}]},
+                        {"repacked_sha256": inspected["repacked_sha256"]}):
+            with self.subTest(changes=changes), self.assertRaises(kb.CasError):
+                kb.read_inspect(json.dumps(dict(rejected, **changes)))
+
     def test_existing_object_is_never_rewritten(self):
         self.save()
         path = self.state.cas_path(HASH)
@@ -173,6 +202,43 @@ class CasTests(unittest.TestCase):
             with self.assertRaisesRegex(kb.CasError, "existing CAS object or repack differs"):
                 self.state.store_cas(collect, json.dumps(dict(inspected, repacked_sha256=sha(new_bytes))))
         self.assertEqual(path.read_bytes(), original)
+
+    def test_store_rejects_writable_existing_object(self):
+        self.save()
+        self.state.cas_path(HASH).chmod(0o600)
+        with self.assertRaisesRegex(kb.CasError, "existing CAS object or repack differs"):
+            self.save()
+
+    def test_store_rehashes_repack_even_when_object_exists(self):
+        self.save()
+        collect, inspected = self.replies()
+        Path(inspected["repacked_path"]).write_bytes(b"changed repack bytes")
+        with self.assertRaisesRegex(kb.CasError, "existing CAS object or repack differs"):
+            self.state.store_cas(collect, json.dumps(inspected))
+
+    def test_store_does_not_replace_missing_indexed_object(self):
+        self.save()
+        path = self.state.cas_path(HASH)
+        path.chmod(0o600)
+        path.unlink()
+        with self.assertRaisesRegex(kb.CasIntegrityError, "indexed CAS object is missing"):
+            self.save()
+        self.assertFalse(path.exists())
+
+    def test_store_rejects_conflicting_index_hash(self):
+        self.save()
+        with self.state.connection() as db:
+            db.execute("UPDATE cas_objects SET bytes_sha256 = ?", ("f" * 64,))
+        with self.assertRaisesRegex(kb.CasIntegrityError, "indexed CAS hash disagrees"):
+            self.save()
+
+    def test_store_refuses_a_cas_parent_reported_as_symlink(self):
+        path = self.state.cas_path(HASH)
+        real_is_symlink = Path.is_symlink
+        with patch.object(Path, "is_symlink", lambda name: name == path.parent or real_is_symlink(name)):
+            with self.assertRaisesRegex(kb.CasError, "invalid CAS path"):
+                self.save()
+        self.assertFalse(path.exists())
 
     def test_durability_failure_leaves_only_a_reported_orphan(self):
         collect, inspected = self.replies()
@@ -217,6 +283,53 @@ class CasTests(unittest.TestCase):
                 self.promote(attempt_id=aid)
         self.assertEqual(self.state.status()["jobs"][0]["promotions"], [])
 
+    def test_promotion_requires_collected_attempt_bound_to_the_artifact(self):
+        self.save()
+        self.accept("wrong-hash", OTHER)
+        self.accept("not-collected")
+        self.verify("v1", "wrong-hash")
+        self.verify("v2", "not-collected")
+        with self.state.connection() as db:
+            db.execute("UPDATE attempts SET status = 'exited' WHERE attempt_id = 'not-collected'")
+        for attempt in ("wrong-hash", "not-collected"):
+            with self.subTest(attempt=attempt), self.assertRaisesRegex(kb.CasError, "accepted attempt"):
+                self.promote(attempt_id=attempt)
+        self.assertEqual(self.state.status()["jobs"][0]["promotions"], [])
+
+    def test_promotion_refuses_attempt_with_recorded_failure(self):
+        self.save()
+        self.accept()
+        self.verify()
+        self.state.record_attempt_failure("attempt-1", "invalid_output")
+        with self.assertRaisesRegex(kb.CasError, "accepted attempt"):
+            self.promote()
+        self.assertEqual(self.state.status()["jobs"][0]["promotions"], [])
+
+    def test_promotion_refuses_pass_with_noninteger_check_count(self):
+        self.save()
+        self.accept()
+        self.verify(count=1.5)
+        with self.assertRaisesRegex(kb.CasError, "bound PASS"):
+            self.promote()
+        self.assertEqual(self.state.status()["jobs"][0]["promotions"], [])
+
+    def test_promotion_refuses_invalid_slot_and_inactive_job(self):
+        self.save()
+        self.accept()
+        self.verify()
+        with self.assertRaisesRegex(kb.CasError, "invalid promotion slot"):
+            self.promote(slot="final#01")
+        self.state.set_job_status(JOB, "cancelled")
+        with self.assertRaisesRegex(kb.CasError, "requires an active job"):
+            self.promote()
+        self.assertEqual(self.state.status()["jobs"][0]["promotions"], [])
+
+    def test_promotion_refuses_even_duplicate_for_quarantined_job(self):
+        self.record_promoted()
+        self.state.set_job_status(JOB, "quarantined(integrity)")
+        with self.assertRaisesRegex(kb.CasError, "job is quarantined"):
+            self.promote()
+
     def test_same_slot_same_hash_is_idempotent_including_concurrent_calls(self):
         self.save()
         self.accept()
@@ -241,6 +354,16 @@ class CasTests(unittest.TestCase):
         self.assertEqual(job["status"], "quarantined(logic_error)")
         self.assertEqual(job["promotions"], [{"slot": "final#0", "artifact_hash": HASH, "attempt_id": "attempt-1"}])
         self.assertTrue(self.state.cas_path(OTHER).is_file())
+
+    def test_same_slot_different_hash_quarantines_without_pass_or_cas_object(self):
+        self.record_promoted()
+        self.accept("attempt-2", OTHER)
+        self.assertEqual(self.promote(attempt_id="attempt-2", artifact_hash=OTHER),
+                         {"status": "quarantined(logic_error)", "deduplicated": False})
+        job = self.state.status()["jobs"][0]
+        self.assertEqual(job["status"], "quarantined(logic_error)")
+        self.assertEqual(job["promotions"], [{"slot": "final#0", "artifact_hash": HASH, "attempt_id": "attempt-1"}])
+        self.assertFalse(self.state.cas_path(OTHER).exists())
 
     def test_job_promoted_requires_final_slot_and_bound_pass(self):
         self.accept()
@@ -293,6 +416,77 @@ class CasTests(unittest.TestCase):
         with self.assertRaises(kb.CasError):
             self.state.recover_cas(Mock(return_value='{"ok":true}'))
         self.assertEqual(self.state.status()["jobs"][0]["status"], "active")
+
+    def test_recovery_skips_evaluator_for_writable_or_unindexed_object(self):
+        self.record_promoted()
+        path = self.state.cas_path(HASH)
+        path.chmod(0o600)
+        inspect = Mock(side_effect=self.reinspect)
+        self.assertEqual(self.state.recover_cas(inspect)["affected_jobs"], [JOB])
+        path.chmod(0o444)
+        with self.state.connection() as db:
+            db.execute("DELETE FROM cas_objects")
+        self.assertEqual(self.state.recover_cas(inspect)["affected_jobs"], [JOB])
+        inspect.assert_not_called()
+
+    def test_recovery_checks_evaluator_source_hash(self):
+        self.record_promoted()
+        inspect = Mock(side_effect=lambda path: self.reinspect(path, source_sha256="f" * 64))
+        self.assertEqual(self.state.recover_cas(inspect)["affected_jobs"], [JOB])
+        inspect.assert_called_once_with(self.state.cas_path(HASH))
+
+    def test_recovery_reports_rejected_inspection_as_unconfirmed(self):
+        self.record_promoted()
+        inspect = Mock(side_effect=lambda path: self.reinspect(
+            path, ok=False, reasons=["rejected"], canonical_hash=None, repacked_path=None, repacked_sha256=None))
+        with self.assertRaisesRegex(kb.CasError, "CAS inspect rejected"):
+            self.state.recover_cas(inspect)
+        self.assertEqual(self.state.status()["jobs"][0]["status"], "active")
+
+    def test_recovery_checks_for_changes_during_inspection(self):
+        self.record_promoted()
+
+        def inspect(path):
+            reply = self.reinspect(path)
+            path.chmod(0o600)
+            path.write_bytes(b"changed while evaluator was running")
+            path.chmod(0o444)
+            return reply
+
+        self.assertEqual(self.state.recover_cas(inspect)["affected_jobs"], [JOB])
+        self.assertEqual(self.state.status()["jobs"][0]["status"], "quarantined(integrity)")
+
+    def test_recovery_commits_confirmed_damage_even_when_evaluator_times_out(self):
+        self.record_promoted()
+        other_job = "job-000002"
+        kb.submit_manifest(self.state.root, json.dumps(dict(manifest(), job_id=other_job, request_key="req-2")))
+        self.state.set_job_status(other_job, "active")
+        self.save(OTHER)
+        self.accept("attempt-2", OTHER, job_id=other_job)
+        self.verify("v2", "attempt-2", OTHER, job_id=other_job)
+        self.state.promote(other_job, "final#0", "attempt-2", OTHER)
+        damaged = self.state.cas_path(OTHER)
+        damaged.chmod(0o600)
+        damaged.write_bytes(b"corrupt bytes")
+        damaged.chmod(0o444)
+
+        def inspect(path):
+            self.assertEqual(path, self.state.cas_path(HASH))
+            # A separate writer must be able to acquire the lock during the call.
+            with self.state.connection() as db:
+                db.execute("PRAGMA busy_timeout = 0")
+                db.execute("BEGIN IMMEDIATE")
+            raise TimeoutError("evaluator unavailable")
+
+        for _ in range(2):
+            with self.assertRaisesRegex(TimeoutError, "evaluator unavailable"):
+                self.state.recover_cas(inspect)
+            jobs = {job["job_id"]: job["status"] for job in self.state.status()["jobs"]}
+            self.assertEqual(jobs, {JOB: "active", other_job: "quarantined(integrity)"})
+        with self.state.connection() as db:
+            count = db.execute("SELECT count(*) FROM events WHERE job_id = ? AND kind = 'job_status_changed'",
+                               (other_job,)).fetchone()[0]
+        self.assertEqual(count, 2)  # Activation and one quarantine.
 
 
 if __name__ == "__main__":
