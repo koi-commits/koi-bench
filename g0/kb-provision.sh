@@ -73,6 +73,7 @@ stage_base() {
   id -u kb-sbx >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin --user-group kb-sbx
 
   install -d -m 0700 /var/lib/kb /var/lib/kb/reports /var/lib/kb/cas /var/lib/kb/relay /var/lib/kb/probe /var/lib/kb/export
+  install -d -m 0700 /var/lib/kb/marks /var/lib/kb/marks/attempt /var/lib/kb/marks/evalrun
   install -d -m 0755 /srv/kb
   install -d -m 0711 /srv/kb/attempts /srv/kb/evalruns
   install -d -m 0755 /opt/kb /opt/kb/policy /opt/kb/policy/adapters /usr/local/lib/kb

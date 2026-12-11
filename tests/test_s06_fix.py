@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """S06 fix: directory and file modes must survive umask 077 without following symlinks; failure stderr is kept,
-escaped and bounded.
+escaped and bounded; unit marks live under KB, outside the unit's TemporaryFileSystem=/srv/kb.
 
 No root needed: privileged calls are replaced. Linux only (POSIX modes).
 """
@@ -70,6 +70,8 @@ def done(rc, err=b""):
 def supervisor(run):
     """kb-supervisor with its directories in a temp dir and every privileged operation replaced."""
     tmp = tempfile.mkdtemp()
+    for kind in ("attempt", "evalrun"):      # made by kb-provision.sh on the target
+        os.makedirs(tmp + "/marks/" + kind, 0o700)
     with mock.patch.multiple(S, ATT=tmp, EVR=tmp, KB=tmp, LOCK=tmp + "/lock",
                              read_stdin_to=fake_stdin_to, user_proc_count=lambda user: 0), \
             mock.patch.object(S.shutil, "chown"), mock.patch.object(S.subprocess, "run", run), \
@@ -123,6 +125,41 @@ def tree():
 
 def outside_untouched(t):
     return (mode(t.outdir), os.listdir(t.outdir), mode(t.outfile), read(t.outfile)) == (0o700, [], 0o600, b"keep")
+
+
+def launched(t, aid):
+    """A prepared attempt whose launch intent is on disk."""
+    S.cmd_prepare(aid, "kb-claude")
+    with open(t + "/%s/meta/intent" % aid, "wb"):
+        pass
+
+
+def write_marks(kind, rid, whats):
+    """What the '+' hooks do."""
+    with mock.patch.dict(os.environ, {"SERVICE_RESULT": "success"}):
+        for what in whats:
+            S.cmd_mark(kind, what, rid)
+
+
+def with_hooks(rid, whats):
+    """subprocess.run whose systemd-run leaves these evalrun marks."""
+    def run(cmd, **k):
+        if cmd[0] == "systemd-run":
+            write_marks("evalrun", rid, whats)
+        return done(0)
+    return run
+
+
+def raised(fn, *args):
+    try:
+        fn(*args)
+    except OSError as e:
+        return type(e).__name__
+    return None
+
+
+def sbx_run(rid):
+    S.cmd_sbx_run(rid, "probe", "60", "512M", "16", "")
 
 
 NOISY = b"\x1b[31m\xff\n" + b"x" * 10000 + b"TAIL\n"
@@ -185,6 +222,110 @@ with supervisor(lambda *a, **k: done(1, NOISY)) as t:
     code = refused(S.cmd_launch, "a1", "claude", "60", "1G")
     check("launch: failed systemd-run keeps a bounded, escaped record",
           code == 6 and bounded_and_escaped(read(t + "/a1/meta/launch_failed")), code)
+
+# Unit marks (S06 fix2): <KB>/marks/<attempt|evalrun>/<id>/{started,stopped}
+BOTH = ("started", "stopped")
+
+with supervisor(lambda *a, **k: done(0)) as t:
+    got = [S.mark_dir("attempt", "a1"), S.mark_dir("evalrun", "r1")]
+    check("marks: directory is derived from kind and id under KB",
+          got == [t + "/marks/attempt/a1", t + "/marks/evalrun/r1"], got)
+    users = (lambda x: S.mark_dir("attempt", x), lambda x: S.cmd_prepare(x, "kb-claude"), sbx_run,
+             S.attempt_status, lambda x: S.cmd_mark("attempt", "started", x))
+    for bad in ("", "..", "a/b", "../a1", "a1/..", "/a1"):
+        got = [refused(fn, bad) for fn in users]
+        check("marks: id %r is refused by mark_dir, prepare, sbx-run, status and _mark" % bad,
+              got == [2] * len(users), got)
+    got = [refused(S.cmd_mark, "job", "started", "a1"), refused(S.cmd_mark, "attempt", "intent", "a1")]
+    check("_mark: unknown kind or mark name is refused", got == [2, 2], got)
+    got = raised(S.cmd_mark, "attempt", "started", "a9")
+    check("_mark: without the directory from prepare it fails and creates nothing",
+          got == "FileNotFoundError" and os.listdir(t + "/marks/attempt") == [], got)
+
+with supervisor(lambda *a, **k: done(0)) as t, mock.patch.object(S.time, "sleep"), \
+        mock.patch.object(S, "make_dir", wraps=S.make_dir) as made:
+    S.cmd_prepare("a1", "kb-claude")
+    sbx_run("r1")
+    write_marks("attempt", "a1", ["started"])
+    got = [c.args for c in made.call_args_list if c.args[0].startswith(os.path.join(t, "marks"))]
+    check("marks: id dirs are made by make_dir (umask-safe, does not follow symlinks)",
+          got == [(S.mark_dir("attempt", "a1"), 0o700), (S.mark_dir("evalrun", "r1"), 0o700)], got)
+    rels =("marks/attempt/a1", "marks/evalrun/r1", "marks/attempt/a1/started")
+    got = modes(t, *rels)
+    check("marks: id dirs 0700 and mark file 0600 under umask 077", got == ["0o700", "0o700", "0o600"], got)
+    owners = [os.stat(os.path.join(t, r)).st_uid for r in rels]
+    chowned = [c.args[0] for c in S.shutil.chown.call_args_list if c.args[0].startswith(os.path.join(t, "marks"))]
+    check("marks: owned by the supervisor's own uid, never chowned",
+          owners == [os.geteuid()] * 3 and not chowned, (owners, chowned))
+
+with supervisor(lambda *a, **k: done(0)) as t:
+    os.mkdir(t + "/outside", 0o700)
+    os.symlink(t + "/outside", t + "/marks/attempt/a1")
+    os.mkdir(t + "/marks/evalrun/r1")
+    got = raised(S.cmd_prepare, "a1", "kb-claude")
+    check("prepare: a symlink at the mark dir is refused, not followed, and no attempt is made",
+          got == "FileExistsError" and os.listdir(t + "/outside") == [] and not os.path.exists(t + "/a1"), got)
+    got = raised(sbx_run, "r1")
+    check("sbx-run: a leftover mark dir is refused and no run is made",
+          got == "FileExistsError" and not os.path.exists(t + "/r1"), got)
+
+for whats, verdict in (((), "uncertain"), (("started",), "uncertain"), (("stopped",), "infra_error"),
+                       (BOTH, "exited")):
+    with supervisor(lambda *a, **k: done(0)) as t:
+        launched(t, "a1")
+        write_marks("attempt", "a1", whats)
+        st = S.attempt_status("a1")
+        got = (st["verdict"], st["started"], st["stopped"] and st["stopped"]["service_result"])
+        check("status: marks %s give %s" % (list(whats), verdict),
+              got == (verdict, "started" in whats, "success" if "stopped" in whats else None), got)
+
+with supervisor(lambda *a, **k: done(0)) as t:
+    S.cmd_prepare("a1", "kb-claude")
+    write_marks("attempt", "a1", BOTH)
+    got = S.attempt_status("a1")["verdict"]
+    check("status: marks without an intent are not_launched", got == "not_launched", got)
+
+with supervisor(lambda *a, **k: done(0)) as t:
+    launched(t, "a1")
+    for what in BOTH:
+        with open(os.path.join(t, "a1", "meta", what), "wb") as f:
+            f.write(b"{}")
+    st = S.attempt_status("a1")
+    got = (st["verdict"], st["started"], st["stopped"])
+    check("status: files at the old place in meta are not read", got == ("uncertain", False, None), got)
+
+for whats in ((), BOTH):
+    out = []
+    with supervisor(lambda *a, **k: done(0)) as t, mock.patch.object(S, "emit", out.append), \
+            mock.patch.object(S, "collect_tree", lambda *a: ("ok", 1024, "x", 0)):
+        launched(t, "a1")
+        write_marks("attempt", "a1", whats)
+        with mock.patch.object(S, "unit_props", lambda unit, props: {"ActiveState": "active"}):
+            code = refused(S.cmd_collect, "a1", "4096")
+        S.cmd_collect("a1", "4096")
+        check("collect: marks %s: refused while active, collected once stopped and clean" % list(whats),
+              code == 4 and out[-1]["status"] == "ok", (code, out[-1]))
+
+for whats in ((), ("started",), ("stopped",), BOTH):
+    out = []
+    with supervisor(with_hooks("r1", whats)) as t, mock.patch.object(S, "emit", out.append), \
+            mock.patch.object(S.time, "sleep"):
+        sbx_run("r1")
+        got = (out[0]["started"], out[0]["stopped"] and out[0]["stopped"]["service_result"])
+        check("sbx-run: result reports marks %s" % list(whats),
+              got == ("started" in whats, "success" if "stopped" in whats else None), got)
+        got = (sorted(os.listdir(t + "/marks/evalrun/r1")), sorted(os.listdir(t + "/r1/meta")))
+        check("sbx-run: marks %s are only in the mark dir" % list(whats),
+              got[0] == sorted(whats) and not set(got[1]) & set(BOTH), got)
+
+old = []
+for root, dirs, files in os.walk(G0):
+    dirs[:] = [d for d in dirs if d != "__pycache__"]
+    old += [f for f in files if any(x in read(os.path.join(root, f)) for x in (b"meta/started", b"meta/stopped"))]
+check("g0/ no longer refers to meta/started or meta/stopped", not old, old)
+check("provision makes the mark parents as 0700 dirs",
+      b"install -d -m 0700 /var/lib/kb/marks /var/lib/kb/marks/attempt /var/lib/kb/marks/evalrun\n"
+      in read(os.path.join(G0, "kb-provision.sh")))
 
 with tree() as t:
     os.mkdir(t.dest + "/e")
