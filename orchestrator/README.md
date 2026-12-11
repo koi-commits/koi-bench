@@ -33,7 +33,7 @@ O02 提供 `init`、`submit`、`status --json` 和状态 API。调用方提供 s
 | --- | --- | --- |
 | `planned` | `running` | §5.2 主链 |
 | `running` | `exited` | §5.2 主链 |
-| `exited` | `collected` | §5.2 主链 |
+| `exited` | `collected`、`uncertain`、`infra_error`、`cancelled` | §5.2 主链及 CX-020 终止边 |
 | `planned`、`running` | `uncertain`、`infra_error`、`cancelled` | §5.2 规定终止状态；O02 选择在这两个阶段开放相应转换 |
 | `collected`、`uncertain`、`infra_error`、`cancelled` | 无出边 | O02 实现 |
 
@@ -76,4 +76,22 @@ PASS test_same_slot_same_hash_is_idempotent_including_concurrent_calls
 PASS test_same_slot_different_hash_quarantines_without_pass_or_cas_object
 PASS test_recovery_reinspects_canonical_hash
 PASS test_recovery_commits_confirmed_damage_even_when_evaluator_times_out
+~~~
+
+## 崩溃与恢复
+
+使用 `kb.py --root DIR recover` 复核 CAS 并根据 supervisor 的 `verdict` 对齐未完成的 attempt。恢复只查询既有 attempt；确认未启动的 attempt 取消，`uncertain` 和 `infra_error` 结束原 attempt。恢复报告列出孤儿 CAS 对象，已提交的最终晋升可以完成 job 状态转换。
+
+O05 的离线 `run --until-idle` 驱动 `single-v1` 的恢复路径，由同一个控制进程串行处理。输入 tar 来自 `DIR/inputs/<input_ref 的 64 位十六进制>.tar`，提交新 intent 前先比对字节哈希。运行遇到仍在执行的 attempt 时交还控制，后续调用根据新的 verdict 继续。工程模式在本路径允许一次新的基础设施重试，每次使用新 attempt ID 和同一冻结输入。完整配方、重试策略、调度及 HALT 确认由 O06 接入。
+
+`KB_CRASHPOINT=CP1` 至 `CP8` 接受 §6.1 的名称或编号，可附 `:N` 在第 N 次命中时退出 137。CP6 位于 SQLite 事务提交前，CP7 和 CP8 位于对应事务提交后。
+
+实测命令 `python3 -B tests/test_o05_recover.py`。测试使用 O03 fake supervisor 和 evaluator，子进程执行实际退出及重启。输出节选如下。
+
+~~~
+PASS test_cp2_launch_is_not_repeated
+PASS test_cp6_uncommitted_promotion_rolls_back
+PASS test_cp7_committed_promotion_is_finalized_by_recovery
+PASS test_cp8_reuses_the_durable_verification
+PASS test_uncertain_is_terminal_and_retry_uses_new_id_and_frozen_input
 ~~~
