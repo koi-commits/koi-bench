@@ -11,6 +11,12 @@
 | 部分原生命令的退出码未参与判定：发行版枚举失败仍可能继续安装；报告读取失败仍写文件、仍以 0 退出；`idle-check`、`summary` 的退出码被丢弃 | 枚举失败即停；报告只在命令退出 0 后写入，两份 G0 报告为必需，导出失败时明确提示并以非零退出，G1 / Pilot 报告可选；G0a 同时要求这两步退出 0 | g0/g0-host.ps1 |
 | `wsl.exe` 在 stderr 打印代理警告，且该 stderr 在 PowerShell 内被重定向时（如 `2>$null`），Windows PowerShell 5.1 在 `Stop` 下抛出异常 | 全部调用经过 `InvokeWsl`（局部 `Continue`，调用前把 `$LASTEXITCODE` 置 -1，以它判定） | g0/g0-host.ps1 |
 
+## S06：第二次实机 G0a 失败后的修复（尚未实机复跑）
+
+| 问题 | 修复 | 文件 |
+|---|---|---|
+| attempt 单元带 `TemporaryFileSystem=/srv/kb:ro`，`+` 前缀的 `_mark` 钩子也越不过它，写 `/srv/kb/attempts/<id>/meta/` 下的 mark 报 `FileNotFoundError`，8 个 attempt 全部未启动 | mark 移到 `/var/lib/kb/marks/<attempt\|evalrun>/<id>/{started,stopped}`；id 目录（root，0700）由 prepare、sbx-run 在单元外创建，钩子不建目录；`meta/` 里的旧位置不再读写，没有兼容回退 | g0/kb-supervisor, g0/kb-provision.sh |
+
 # koi-bench v0.1.0-rc5 CHANGELOG（rc4 → rc5，只修缺陷，不改架构）
 
 | 缺陷 | 修复 | 文件 | 验证程度 |

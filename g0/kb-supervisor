@@ -17,6 +17,9 @@ under that agent's uid (setpriv); all parsing happens in kb-evaltool as kb-eval.
   _mark    <attempt|evalrun> <started|stopped> <id>  internal: ExecStartPre=+ / ExecStopPost=+
   _halt-check                                        internal: ExecStartPre=+, exit 3 if the HALT marker exists, else 0
 Exit: 0 ok, 2 invalid request, 3 refused (exists / already launched / busy), 4 unclean, 5 limit, 6 error.
+
+Unit marks: /var/lib/kb/marks/<attempt|evalrun>/<id>/{started,stopped}. The id directory is made by prepare /
+sbx-run, never by the hooks. Not under /srv/kb: a '+' hook still sees the unit's TemporaryFileSystem=/srv/kb.
 """
 import fcntl
 import hashlib
@@ -115,6 +118,10 @@ def valid_id(x):
     return x
 
 
+def mark_dir(kind, rid):
+    return os.path.join(KB, "marks", kind, valid_id(rid))
+
+
 def unit_props(unit, props):
     r = subprocess.run(["systemctl", "show", unit] + ["-p" + p for p in props],
                        capture_output=True, text=True)
@@ -198,6 +205,7 @@ def cmd_prepare(aid, user):
     with Lock():
         if os.path.lexists(d):
             die(3, "attempt exists")
+        make_dir(mark_dir("attempt", aid), 0o700)
         make_dir(d, 0o711)
         os.mkdir(d + "/meta", 0o700)
         os.mkdir(d + "/ws", 0o700)
@@ -275,8 +283,9 @@ def attempt_status(aid):
     unit = "kb-attempt-%s.service" % aid
     p = unit_props(unit, ["LoadState", "ActiveState", "SubState", "Result", "ControlGroup", "InvocationID"])
     intent = os.path.lexists(d + "/meta/intent")
-    started = os.path.exists(d + "/meta/started")
-    stopped = read_json(d + "/meta/stopped")
+    marks = mark_dir("attempt", aid)
+    started = os.path.exists(marks + "/started")
+    stopped = read_json(marks + "/stopped")
     cg = cgroup_proc_count(p.get("ControlGroup"))
     up = user_proc_count(user) if user else 0
     clean = cg == 0 and up == 0
@@ -407,6 +416,8 @@ def cmd_sbx_run(rid, profile, timeout, mem, scratch_mb, subdir):
             die(3, "halted")
         if user_proc_count(SBX) > 0:
             die(3, "busy: kb-sbx has running processes")
+        marks = mark_dir("evalrun", rid)
+        make_dir(marks, 0o700)
         make_dir(d, 0o711)
         os.mkdir(d + "/meta", 0o700)
         os.mkdir(d + "/scratch", 0o700)
@@ -454,12 +465,12 @@ def cmd_sbx_run(rid, profile, timeout, mem, scratch_mb, subdir):
             subprocess.run(cmd, capture_output=True)
             st = stop_unit("kb-evalrun-%s.service" % rid, SBX)
             for _ in range(20):                      # ExecStopPost marker may land just after --wait returns
-                if os.path.exists(d + "/meta/stopped"):
+                if os.path.exists(marks + "/stopped"):
                     break
                 time.sleep(0.25)
-            stopped = read_json(d + "/meta/stopped")
+            stopped = read_json(marks + "/stopped")
             res = {"run_id": rid, "clean": st["clean"], "escaped_processes": st["escaped_processes"],
-                   "started": os.path.exists(d + "/meta/started"), "stopped": stopped,
+                   "started": os.path.exists(marks + "/started"), "stopped": stopped,
                    "stdout_bytes": os.path.getsize(d + "/meta/stdout") if os.path.exists(d + "/meta/stdout") else 0}
             if subdir and st["clean"] and os.path.isdir(os.path.join(d, "scratch", subdir)):
                 cst, n, digest, rej = collect_tree(SBX, os.path.join(d, "scratch", subdir), d + "/meta/out.tar", 64 << 20)
@@ -573,10 +584,9 @@ def cmd_halt_check():
 
 
 def cmd_mark(kind, what, rid):
-    base = {"attempt": ATT, "evalrun": EVR}.get(kind)
-    if base is None or what not in ("started", "stopped"):
+    if kind not in ("attempt", "evalrun") or what not in ("started", "stopped"):
         die(2, "bad mark")
-    path = os.path.join(base, valid_id(rid), "meta", what)
+    path = os.path.join(mark_dir(kind, rid), what)
     if what == "started":
         data = {"at": time.time()}
     else:
